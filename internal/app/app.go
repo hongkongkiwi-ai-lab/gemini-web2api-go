@@ -1,6 +1,7 @@
 package app
 
 import (
+	"encoding/json"
 	"flag"
 	"fmt"
 	"net"
@@ -16,7 +17,16 @@ func logf(format string, args ...interface{}) {
 	msg := fmt.Sprintf(format, args...)
 	raw := fmt.Sprintf("[%s] %s", now.Format("15:04:05"), msg)
 	if rtCfg().LogRequests {
-		fmt.Fprintln(os.Stderr, raw)
+		if os.Getenv("LOG_JSON") == "1" {
+			line, _ := json.Marshal(map[string]string{
+				"ts":    now.Format(time.RFC3339),
+				"level": "info",
+				"msg":   msg,
+			})
+			fmt.Fprintln(os.Stderr, string(line))
+		} else {
+			fmt.Fprintln(os.Stderr, raw)
+		}
 	}
 	globalLogBuffer.Add(now, msg, raw)
 }
@@ -34,6 +44,9 @@ func maskKey(k string) string {
 
 // Run 是进程入口，由根目录的 main.go 调用。
 func Run() {
+	if dispatchCommand(os.Args[1:]) {
+		return
+	}
 	port := flag.Int("port", 0, "listening port (default: 8083 or config.json)")
 	configPath := flag.String("config", "", "path to config.json")
 	cookieFile := flag.String("cookie-file", "", "path to cookie file")
@@ -42,6 +55,7 @@ func Run() {
 	dbPath := flag.String("db", "", "SQLite path (default: ./data/gemini.db)")
 	adminToken := flag.String("admin-token", "", "admin token (empty = no auth, only safe on 127.0.0.1)")
 	apiKey := flag.String("api-key", "", "API key for /v1/* (locked). Empty = use kv-table key (auto-gen on first boot, mutable from admin UI)")
+	autoUpdate := flag.Bool("auto-update", false, "periodically check and install updates (or set AUTO_UPDATE=1 / config auto_update)")
 	showVersion := flag.Bool("version", false, "print version and exit")
 	flag.Parse()
 
@@ -75,6 +89,10 @@ func Run() {
 	if envTok := os.Getenv("ADMIN_TOKEN"); envTok != "" && cfg.AdminToken == "" {
 		cfg.AdminToken = envTok
 	}
+	if envTOTP := os.Getenv("ADMIN_TOTP_SECRET"); envTOTP != "" && cfg.AdminTOTPSecret == "" {
+		cfg.AdminTOTPSecret = envTOTP
+	}
+	autoUpdateEnabled := cfg.AutoUpdate || *autoUpdate || os.Getenv("AUTO_UPDATE") == "1"
 
 	// boot DB and load proxy pool
 	getDB()
@@ -92,7 +110,11 @@ func Run() {
 		case "OPTIONS":
 			handleOptions(w, r)
 		case "GET":
-			handleModels(w, r)
+			if wantsAnthropicModels(r) {
+				handleAnthropicModels(w, r)
+			} else {
+				handleModels(w, r)
+			}
 		default:
 			writeJSON(w, 405, map[string]string{"error": "method not allowed"})
 		}
@@ -118,18 +140,29 @@ func Run() {
 		}
 	}))
 	// /v1/videos —— OpenAI(Sora) 形状的异步视频生成。POST 建任务，GET 轮询，GET .../content 下 MP4。
+	// OpenAI Images API, backed by the existing gemini-image media model.
+	mux.HandleFunc("/v1/images/generations", requireAPIKey(handleImageGenerations))
+	mux.HandleFunc("/v1/images/edits", requireAPIKey(handleImageEdits))
+	mux.HandleFunc("/v1/files", requireAPIKey(handleFilesAPI))
+	mux.HandleFunc("/v1/files/", requireAPIKey(handleFileItem))
 	mux.HandleFunc("/v1/videos", requireAPIKey(handleCreateVideo))
 	mux.HandleFunc("/v1/videos/", requireAPIKey(handleVideoItem))
 	// Google 原生 Gemini API 形状（/v1beta/models/{model}:generateContent 等），给 Google SDK
 	// 和网关的 Google provider 用。翻译层在 gemini_api.go，底下跟 OpenAI 接口同一条链。
 	mux.HandleFunc("/v1beta/models", requireAPIKey(handleGeminiModels))
 	mux.HandleFunc("/v1beta/models/", requireAPIKey(handleGeminiModelItem))
+	// Anthropic Messages API (Claude Code / Anthropic SDK shape). Same Gemini core.
+	mux.HandleFunc("/v1/messages", requireAPIKeyAnthropic(handleAnthropicMessages))
+	mux.HandleFunc("/v1/messages/count_tokens", requireAPIKeyAnthropic(handleAnthropicCountTokens))
+	mux.HandleFunc("/v1/audio/transcriptions", requireAPIKey(handleAudioTranscriptions))
+	mux.HandleFunc("/v1/audio/translations", requireAPIKey(handleAudioTranslations))
+	mux.HandleFunc("/v1/audio/transcriptions/stream", requireAPIKey(handleAudioTranscriptionStream))
 	mux.HandleFunc("/v1/models/", requireAPIKey(handleV1GeminiAction)) // google-genai 3.x 默认走 v1
 	// MCP over HTTP（Streamable HTTP）：跟 OpenAI 接口同进程同端口，暴露 web_search。
 	// 用同一把 API key 鉴权，客户端配 Authorization: Bearer <key> 连这个 URL。
 	mux.HandleFunc("/mcp", requireAPIKey(handleMCPHTTP))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/" {
+		if r.URL.Path == "/" || r.URL.Path == "/healthz" {
 			handleRoot(w, r)
 		} else {
 			writeJSON(w, 404, map[string]string{"error": "not found"})
@@ -159,6 +192,9 @@ func Run() {
 		mux.HandleFunc("/admin/api/video-quota", requireAuth(handleAdminVideoQuota))
 		mux.HandleFunc("/admin/api/quota", requireAuth(handleAdminQuota))
 		mux.HandleFunc("/admin/api/logs", requireAuth(handleAdminLogs))
+		mux.HandleFunc("/admin/api/sessions", requireAuth(handleAdminSessions))
+		mux.HandleFunc("/admin/api/audit", requireAuth(handleAdminAudit))
+		mux.HandleFunc("/admin/api/reset-state", requireAuth(handleAdminResetState))
 	}
 
 	addr := fmt.Sprintf("%s:%d", cfg.Host, cfg.Port)
@@ -217,6 +253,9 @@ func Run() {
 	fmt.Printf("  Retry:       %dx / %ds\n", rtCfg().RetryAttempts, rtCfg().RetryDelaySec)
 	fmt.Println()
 	warnEnvProxyIgnored()
+	if autoUpdateEnabled {
+		startAutoUpdater()
+	}
 
 	if err := server.Serve(ln); err != nil {
 		fmt.Fprintf(os.Stderr, "server error: %v\n", err)
