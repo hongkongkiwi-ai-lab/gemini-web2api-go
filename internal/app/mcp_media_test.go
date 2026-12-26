@@ -91,12 +91,12 @@ func TestMCPToolAnnotationsAndMediaCompanionSchemas(t *testing.T) {
 	m := mcpCall(t, "tools/list", map[string]any{})
 	tools := m["tools"].([]interface{})
 	wantReadOnly := map[string]bool{
-		"web_search":       true,
-		"generate_image":   false,
-		"generate_music":   false,
-		"transcribe_audio": true,
+		"web_search":        true,
+		"generate_image":    false,
+		"generate_music":    false,
+		"transcribe_audio":  true,
 		"create_video_task": false,
-		"get_video_status": true,
+		"get_video_status":  true,
 	}
 	for _, raw := range tools {
 		tm := raw.(map[string]interface{})
@@ -146,5 +146,23 @@ func TestApplyImageAndMusicCompanionWireSlots(t *testing.T) {
 	}
 	if len(musMC.MediaCompanion) != 3 || musMC.MediaCompanion[2].([]interface{})[1] != 1 {
 		t.Fatalf("music MediaCompanion = %v, want [nil nil [nil 1]]", musMC.MediaCompanion)
+	}
+}
+
+func TestMCPGenerateMediaTruncatesLongUpstreamReply(t *testing.T) {
+	longText := strings.Repeat("Docker volumes persist data independently of containers. ", 25)
+	err := mcpNoMediaError(longText)
+	if err == nil {
+		t.Fatal("expected error when upstream replies with text only")
+	}
+	msg := err.Error()
+	if !strings.HasPrefix(msg, "no media generated; upstream replied: ") {
+		t.Fatalf("unexpected error prefix: %q", msg)
+	}
+	if len(msg) > 320 {
+		t.Fatalf("upstream text reply was not truncated (len=%d): %q", len(msg), msg)
+	}
+	if err := mcpNoMediaError(""); err == nil || err.Error() != "no media in the response" {
+		t.Fatalf("empty reply error = %v", err)
 	}
 }
