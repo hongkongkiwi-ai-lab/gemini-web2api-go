@@ -18,6 +18,7 @@ func resetRuntimeState() map[string]int {
 	downgradeMu.Lock()
 	downgradeCount := len(downgradeUntil)
 	downgradeUntil = map[downgradeKey]time.Time{}
+	quotaConfirmed = map[downgradeKey]bool{}
 	downgradeMu.Unlock()
 
 	return map[string]int{

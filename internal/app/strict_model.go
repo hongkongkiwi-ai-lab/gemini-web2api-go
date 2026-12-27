@@ -19,16 +19,20 @@ type ModelDowngradedError struct {
 	Reported  string // 服务端自报实际用的
 	AccountID int64  // 被降级的号，0 = 匿名
 	// RetryAfter 是全池都在冷却时最早那个号解冻还要多久，0 = 不知道。
-	RetryAfter time.Duration
+	RetryAfter     time.Duration
+	QuotaConfirmed bool
 }
 
 func (e *ModelDowngradedError) Error() string {
+	if e.QuotaConfirmed {
+		return fmt.Sprintf("Google reports exhausted quota on the cooling accounts for %s, retry after %s", e.Requested, e.RetryAfter.Round(time.Second))
+	}
 	if e.Reported == "" {
-		return fmt.Sprintf("every cookie account was recently downgraded on %s "+
-			"(quota exhausted; strict_model is on), retry after %s", e.Requested, e.RetryAfter.Round(time.Second))
+		return fmt.Sprintf("no eligible account currently serves %s "+
+			"(strict model cooldown after a mismatch), retry after %s", e.Requested, e.RetryAfter.Round(time.Second))
 	}
 	return fmt.Sprintf("requested %s but upstream answered with %s "+
-		"(account quota for this model is likely exhausted; strict_model is on)", e.Requested, e.Reported)
+		"(strict model mismatch; check account access, rollout and quota)", e.Requested, e.Reported)
 }
 
 // 被降级的号按（账号, 模型）冷却：额度按档位算，Argon 用完了 Flash 照样能用，
@@ -41,6 +45,7 @@ type downgradeKey struct {
 var (
 	downgradeMu    sync.Mutex
 	downgradeUntil = map[downgradeKey]time.Time{}
+	quotaConfirmed = map[downgradeKey]bool{}
 )
 
 // quotaResetFn 查账号额度用完后的重置时间，便于测试替换。
@@ -61,6 +66,7 @@ func markDowngraded(accountID int64, mc ModelConfig) {
 	key := downgradeKey{accountID, mc.Upstream}
 	fixed := time.Now().Add(time.Duration(mins) * time.Minute)
 	downgradeMu.Lock()
+	delete(quotaConfirmed, key)
 	downgradeUntil[key] = fixed
 	downgradeMu.Unlock()
 
@@ -74,6 +80,7 @@ func markDowngraded(accountID int64, mc ModelConfig) {
 		// 查的这段时间里又被标过一次（或被清掉）就不覆盖，以新的为准。
 		if cur, exists := downgradeUntil[key]; exists && cur.Equal(fixed) {
 			downgradeUntil[key] = until
+			quotaConfirmed[key] = true
 		}
 		downgradeMu.Unlock()
 		logf("[strict_model] 账号 #%d 额度已用完，%s 冷却到 %s", accountID, mc.Upstream, until.Format(time.RFC3339))
@@ -91,6 +98,7 @@ func coolingAccounts(mc ModelConfig) (map[int64]bool, time.Duration) {
 		left := until.Sub(now)
 		if left <= 0 {
 			delete(downgradeUntil, k)
+			delete(quotaConfirmed, k)
 			continue
 		}
 		if k.model != mc.Upstream {
@@ -126,7 +134,17 @@ func pickAccountForModel(mc ModelConfig, exclude map[int64]bool) (*CookieAccount
 		return a, skip, nil
 	}
 	if len(skip) > 0 && hasCookie() {
-		return nil, skip, &ModelDowngradedError{Requested: mc.Upstream, RetryAfter: soonest}
+		downgradeMu.Lock()
+		confirmed := soonest > 0
+		for id := range skip {
+			key := downgradeKey{id, mc.Upstream}
+			if !quotaConfirmed[key] || !downgradeUntil[key].After(time.Now()) {
+				confirmed = false
+				break
+			}
+		}
+		downgradeMu.Unlock()
+		return nil, skip, &ModelDowngradedError{Requested: mc.Upstream, RetryAfter: soonest, QuotaConfirmed: confirmed}
 	}
 	if mc.Route.Strict {
 		return nil, skip, mc.Route.unavailable()
@@ -154,15 +172,19 @@ func retryOnAnotherAccount(res *StreamResult, err error, mc ModelConfig, exclude
 	return res == nil || (res.Emitted == "" && res.EmittedReasoning == "")
 }
 
-// writeModelDowngraded 回 429 insufficient_quota：跟 OpenAI 额度用完同一个形状，
+// writeModelDowngraded 回 429 model_unavailable：跟 OpenAI 额度用完同一个形状，
 // agent 客户端本来就会把它当「换号 / 等一会」处理，而不是当成功。
 func writeModelDowngraded(w http.ResponseWriter, e *ModelDowngradedError) {
 	if e.RetryAfter > 0 {
 		w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(e.RetryAfter.Seconds()))))
 	}
+	kind := "model_unavailable"
+	if e.QuotaConfirmed {
+		kind = "insufficient_quota"
+	}
 	writeJSON(w, 429, map[string]interface{}{"error": map[string]string{
 		"message": e.Error(),
-		"type":    "insufficient_quota",
+		"type":    kind,
 		"code":    "model_downgraded",
 	}})
 }
