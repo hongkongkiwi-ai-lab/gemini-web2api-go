@@ -21,8 +21,20 @@ func writeJSON(w http.ResponseWriter, status int, data interface{}) {
 }
 
 func handleModels(w http.ResponseWriter, r *http.Request) {
-	var data []map[string]interface{}
+	data := make([]map[string]interface{}, 0)
+	selector := r.PathValue("plan")
+	var plans map[string]bool
+	if selector != "" || cfg.AccountRouting.Mode == "strict" {
+		plans = enabledPlans()
+	}
 	for name, c := range availableModels() {
+		if selector != "" && c.Tool != 0 {
+			continue
+		}
+		c.Route = cfg.AccountRouting.route(name, c)
+		if !providerRoute(selector, name, c).available(plans) {
+			continue
+		}
 		data = append(data, map[string]interface{}{
 			"id":          name,
 			"object":      "model",
@@ -279,6 +291,9 @@ func handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	modelCfg = withThinking(modelName, modelCfg, effortThinking(getStr(req, "reasoning_effort")))
 
+	if !applyAccountRoute(w, r, modelName, &modelCfg) {
+		return
+	}
 	messagesRaw, _ := req["messages"].([]interface{})
 	var messages []map[string]interface{}
 	for _, m := range messagesRaw {
@@ -525,6 +540,9 @@ func handleResponses(w http.ResponseWriter, r *http.Request) {
 		modelCfg = withThinking(modelName, modelCfg, effortThinking(getStr(rp, "effort")))
 	}
 
+	if !applyAccountRoute(w, r, modelName, &modelCfg) {
+		return
+	}
 	messages := responsesToMessages(req)
 
 	toolsRaw, _ := req["tools"].([]interface{})

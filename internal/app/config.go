@@ -7,6 +7,8 @@ import (
 )
 
 type Config struct {
+	AccountRouting AccountRouting `json:"account_routing"`
+
 	Port            int    `json:"port"`
 	Host            string `json:"host"`
 	RetryAttempts   int    `json:"retry_attempts"`
@@ -152,5 +154,8 @@ func loadConfig(path string) error {
 	if err != nil {
 		return err
 	}
-	return json.Unmarshal(data, &cfg)
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return err
+	}
+	return cfg.AccountRouting.validate()
 }

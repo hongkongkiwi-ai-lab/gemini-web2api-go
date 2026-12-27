@@ -74,6 +74,7 @@ const (
 
 // ModelConfig holds the server-side model id plus the legacy MODE_CATEGORY value.
 type ModelConfig struct {
+	Route accountRoute `json:"-"`
 	// HexID 走 x-goog-ext-525001261-jspb header，是服务端唯一认的模型开关。
 	// 实测：不发这个 header 时 inner[79] 取 1..6 全部落到 3.5 Flash-Lite；
 	// header 写 3.6 而 inner[79] 写 6 时拿到的是 3.6 —— header 压过 inner[79]。
@@ -235,7 +236,7 @@ func modelNeedsLogin(mc ModelConfig) bool {
 // （匿名会被上游回 1100），所以带附件时一律挑号。开关关着永远返回 false（保持旧行为：
 // 池里有号就用号）。
 func anonFirstEligible(mc ModelConfig, hasAttachment bool) bool {
-	return rtCfg().AnonFirst && !hasAttachment && !modelNeedsLogin(mc)
+	return mc.Route.Plan == "" && rtCfg().AnonFirst && !hasAttachment && !modelNeedsLogin(mc)
 }
 
 // applyMode8Slots：4 Argon（mode 8）按浏览器 processSession 抓包补齐槽位（protobuf 字段 N == inner[N-1]，
@@ -363,6 +364,7 @@ func resolveModel(modelName string) (string, ModelConfig, error) {
 		}
 		return "", ModelConfig{}, fmt.Errorf("unknown model: %s", modelName)
 	}
+	mc.Route = cfg.AccountRouting.route(modelName, mc)
 	return modelName, mc, nil
 }
 
@@ -666,7 +668,7 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 		}
 		for !slotOK && errors.As(slotErr, &bindErr) && bindErr.Bound {
 			busy[acct.ID] = true
-			next, ok := pickCookieAccountExcept(busy)
+			next, ok := mc.Route.pick(busy, nil)
 			if !ok {
 				break
 			}
@@ -771,7 +773,7 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 		// （见 pickCookieAccountWhere）。取不到时返回 nil，循环自然结束。
 		var moved Proxy
 		movedOK := false
-		acct, _ = pickCookieAccountWhere(next, func(a *CookieAccount) bool {
+		acct, _ = mc.Route.pick(next, func(a *CookieAccount) bool {
 			if !strictBoundElsewhere(a, picked.ID) {
 				return true
 			}
@@ -792,6 +794,9 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 	if lastCookieErr != nil && cookieStr == "" {
 		if mc.PinAccountID > 0 {
 			return attrib(&pinnedAccountError{ID: mc.PinAccountID, Err: lastCookieErr})
+		}
+		if mc.Route.Strict {
+			return attrib(mc.Route.unavailable())
 		}
 		if !rtCfg().FallbackAnon {
 			// 默认报错而不是降级：cookie 失效后上游不会拒绝，只是把你当匿名用户，

@@ -680,7 +680,10 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 					var last *ModelDowngradedError
 					if try > 0 && errors.As(err, &last) {
 						// 换号时已经没号可挑：报上一个号真实的降级，补上解冻时间
-						last.RetryAfter = perr.(*ModelDowngradedError).RetryAfter
+						var exhausted *ModelDowngradedError
+						if errors.As(perr, &exhausted) {
+							last.RetryAfter = exhausted.RetryAfter
+						}
 						break
 					}
 					return "", nil, &StreamResult{}, perr

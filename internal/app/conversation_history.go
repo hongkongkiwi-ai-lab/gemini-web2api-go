@@ -141,11 +141,12 @@ func convScopeKey(mc ModelConfig, tools []map[string]interface{}, choice interfa
 	b, _ := json.Marshal(struct {
 		Version              int
 		Caller, Model        string
+		Route                accountRoute
 		Mode, Thinking, Tool int
 		Account              int64
 		Tools                []map[string]interface{}
 		ToolMode, ForcedTool string
-	}{1, requestScope, mc.HexID, mc.Mode, mc.thinkWire(), mc.Tool, mc.PinAccountID, tools, mode, forced})
+	}{1, requestScope, mc.HexID, mc.Route, mc.Mode, mc.thinkWire(), mc.Tool, mc.PinAccountID, tools, mode, forced})
 	return hashStr(string(b))
 }
 

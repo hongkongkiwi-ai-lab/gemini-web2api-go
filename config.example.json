@@ -1,4 +1,10 @@
 {
+  "account_routing": {
+    "mode": "legacy",
+    "accounts": {},
+    "models": {},
+    "endpoints": false
+  },
   "port": 8083,
   "host": "127.0.0.1",
   "db_path": "./data/gemini.db",
