@@ -78,5 +78,6 @@ func withThinking(name string, mc ModelConfig, choice thinkingChoice) ModelConfi
 		return mc
 	}
 	logf("[thinking] 按请求的思考强度把 %s 换成 %s", name, target)
+	tmc.Route = mc.Route
 	return tmc
 }

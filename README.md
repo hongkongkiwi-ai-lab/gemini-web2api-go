@@ -683,6 +683,8 @@ Cookie 池（按 URL、cookie 内容去重），之后一律从面板管理。�
 
 ## Cookie（可选）
 
+[账号路由配置](docs/account-routing.md)：保留默认轮换、按订阅档位优先选号，或为免费和付费账号设置独立的接口地址。
+
 挂 Google 账号 cookie 后请求走登录态，多出来的能力是 **4 Hydrogen + 思考链**
 （见上文「思考链」一节）、**读图 / 读视频**、**生图（`gemini-image`）/ 动图（`gemini-gif`）/ 音乐（`gemini-music`）
 / 画布（`gemini-canvas`）/ 生视频（`gemini-video`，要 Pro 号）**。免费账号实测

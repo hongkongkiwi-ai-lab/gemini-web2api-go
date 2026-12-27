@@ -122,11 +122,14 @@ func pickAccountForModel(mc ModelConfig, exclude map[int64]bool) (*CookieAccount
 			skip[id] = true
 		}
 	}
-	if a, ok := pickCookieAccountExcept(skip); ok {
+	if a, ok := mc.Route.pick(skip, nil); ok {
 		return a, skip, nil
 	}
 	if len(skip) > 0 && hasCookie() {
 		return nil, skip, &ModelDowngradedError{Requested: mc.Upstream, RetryAfter: soonest}
+	}
+	if mc.Route.Strict {
+		return nil, skip, mc.Route.unavailable()
 	}
 	return nil, skip, nil
 }

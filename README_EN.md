@@ -634,6 +634,8 @@ All flags:
 
 ## Cookie (optional)
 
+[Account routing](docs/account-routing.md) explains how to keep the current rotation, prefer a subscription tier or use separate Free and Paid provider URLs.
+
 Attaching a Google account cookie makes requests run as a signed-in session. What it buys you is **4 Hydrogen plus its reasoning chain** (see the reasoning section above). Verified on a free account: requests on the Flash route report `4 Hydrogen`.
 
 > Signed-in requests must carry an extra XSRF token. The project fetches it from the Gemini page automatically, caches it per cookie and re-fetches on expiry — nothing to configure. (Missing it makes **every** request fail with 400 while anonymous traffic keeps working — an earlier version hit exactly that.)

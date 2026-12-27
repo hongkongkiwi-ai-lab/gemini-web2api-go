@@ -105,6 +105,9 @@ func Run() {
 	startScheduler()
 
 	mux := http.NewServeMux()
+	if cfg.AccountRouting.Endpoints {
+		registerAccountRoutes(mux)
+	}
 	mux.HandleFunc("/v1/models", requireAPIKey(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case "OPTIONS":
