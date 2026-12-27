@@ -42,3 +42,11 @@ Strict and fixed routes use only explicit account declarations. They never use a
 ### Scope
 
 The optional URLs support model discovery, Chat Completions and Responses. They share the API key and let any trusted key holder choose the route, including legacy. Leave `endpoints` false if callers should only use the configured policy. The global mode also applies to Gemini and Anthropic text generation. Media models, video jobs and the admin interface retain their existing behavior. Routing is independent of billing limits. Use separate instances and credentials if clients need isolated access.
+
+### Verified model discovery
+
+Set `account_routing.verified_discovery` to `true` and restart to filter OpenAI model lists on fixed, prefer and strict routes. The default is off. Legacy discovery stays unchanged. An explicit request can still try an unlisted model, subject to normal routing and access checks.
+
+Discovery looks at the latest reported result for each enabled account and exact requested model ID among up to 4,096 recent HTTP 200 or 429 results in the past 24 hours. A matching successful upstream name on one eligible account qualifies. A later reported mismatch or 429 removes that account's evidence until another success. A new pool can start with an empty list. Use a direct test request to populate it, then refresh models in the client. No background prompts are sent. Use a new account ID when switching identities to avoid inheriting earlier results. Discovery does not verify individual reasoning levels or guarantee future quota.
+
+Strict model mismatches keep HTTP 429 and code `model_downgraded`. The error type is `model_unavailable` unless Google's usage data confirms exhausted quota for the cooling accounts. A missing declared plan still produces HTTP 503 with `account_route_unavailable`.

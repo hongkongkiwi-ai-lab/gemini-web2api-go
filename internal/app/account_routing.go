@@ -8,10 +8,11 @@ import (
 // AccountRouting is immutable after startup. Pool IDs, unlike display labels,
 // are unique. A plan is a routing declaration, not a subscription check.
 type AccountRouting struct {
-	Mode      string            `json:"mode"`
-	Accounts  map[int64]string  `json:"accounts"`
-	Models    map[string]string `json:"models"`
-	Endpoints bool              `json:"endpoints"`
+	VerifiedDiscovery bool              `json:"verified_discovery"`
+	Mode              string            `json:"mode"`
+	Accounts          map[int64]string  `json:"accounts"`
+	Models            map[string]string `json:"models"`
+	Endpoints         bool              `json:"endpoints"`
 }
 
 type accountRoute struct {

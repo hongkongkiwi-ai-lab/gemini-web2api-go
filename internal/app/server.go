@@ -27,7 +27,14 @@ func handleModels(w http.ResponseWriter, r *http.Request) {
 	if selector != "" || cfg.AccountRouting.Mode == "strict" {
 		plans = enabledPlans()
 	}
+	var verified map[string]bool
+	if cfg.AccountRouting.VerifiedDiscovery && selector != "legacy" && (selector != "" || cfg.AccountRouting.Mode == "strict" || cfg.AccountRouting.Mode == "prefer") {
+		verified = verifiedModels(selector)
+	}
 	for name, c := range availableModels() {
+		if verified != nil && c.Tool == 0 && !verified[name] {
+			continue
+		}
 		if selector != "" && c.Tool != 0 {
 			continue
 		}
