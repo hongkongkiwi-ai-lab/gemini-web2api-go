@@ -10,16 +10,38 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 )
 
 const (
-	updateDefaultRepo     = "zexadev/gemini-web2api-go"
+	updateDefaultRepo     = "hongkongkiwi-ai-lab/gemini-web2api-go"
 	autoUpdateInterval    = 6 * time.Hour
 	autoUpdateInitialWait = 2 * time.Minute
+)
+
+func effectiveUpdateRepo(repo string) string {
+	if r := strings.Trim(strings.TrimSpace(repo), "/"); r != "" {
+		return r
+	}
+	if env := strings.Trim(strings.TrimSpace(os.Getenv("GEMINI_WEB2API_UPDATE_REPO")), "/"); env != "" {
+		return env
+	}
+	return updateDefaultRepo
+}
+
+type cachedReleaseEntry struct {
+	etag    string
+	release latestRelease
+}
+
+var (
+	releaseCacheMu   sync.Mutex
+	releaseETagCache = map[string]cachedReleaseEntry{}
 )
 
 type releaseAsset struct {
@@ -37,10 +59,7 @@ func updateHTTPClient() *http.Client {
 }
 
 func fetchLatestRelease(repo string) (latestRelease, error) {
-	repo = strings.Trim(strings.TrimSpace(repo), "/")
-	if repo == "" {
-		repo = updateDefaultRepo
-	}
+	repo = effectiveUpdateRepo(repo)
 	url := fmt.Sprintf("https://api.github.com/repos/%s/releases/latest", repo)
 	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, url, nil)
 	if err != nil {
@@ -48,11 +67,22 @@ func fetchLatestRelease(repo string) (latestRelease, error) {
 	}
 	req.Header.Set("User-Agent", "gemini-web2api-go/"+Version)
 	req.Header.Set("Accept", "application/vnd.github+json")
+
+	releaseCacheMu.Lock()
+	cached, hasCached := releaseETagCache[repo]
+	releaseCacheMu.Unlock()
+	if hasCached && cached.etag != "" {
+		req.Header.Set("If-None-Match", cached.etag)
+	}
+
 	resp, err := updateHTTPClient().Do(req)
 	if err != nil {
 		return latestRelease{}, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotModified && hasCached {
+		return cached.release, nil
+	}
 	if resp.StatusCode != http.StatusOK {
 		return latestRelease{}, fmt.Errorf("github releases HTTP %d", resp.StatusCode)
 	}
@@ -62,6 +92,11 @@ func fetchLatestRelease(repo string) (latestRelease, error) {
 	}
 	if strings.TrimSpace(rel.TagName) == "" {
 		return latestRelease{}, fmt.Errorf("latest release has no tag_name")
+	}
+	if etag := strings.TrimSpace(resp.Header.Get("ETag")); etag != "" {
+		releaseCacheMu.Lock()
+		releaseETagCache[repo] = cachedReleaseEntry{etag: etag, release: rel}
+		releaseCacheMu.Unlock()
 	}
 	return rel, nil
 }
@@ -276,9 +311,29 @@ func applyRelease(rel latestRelease, repo, exePath string) error {
 		os.Remove(tmpName)
 		return err
 	}
+	// Pre-swap smoke check: verify the staged binary runs `--version` on this
+	// host before atomically replacing the live executable.
+	if err := verifyStagedBinary(tmpName); err != nil {
+		os.Remove(tmpName)
+		return fmt.Errorf("staged binary failed pre-swap smoke check: %w", err)
+	}
 	if err := os.Rename(tmpName, exePath); err != nil {
 		os.Remove(tmpName)
 		return err
+	}
+	return nil
+}
+
+func verifyStagedBinary(binPath string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, binPath, "--version")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("%v (%s)", err, strings.TrimSpace(string(out)))
+	}
+	if !strings.Contains(string(out), "gemini-web2api-go") {
+		return fmt.Errorf("unexpected --version output: %q", strings.TrimSpace(string(out)))
 	}
 	return nil
 }
@@ -295,7 +350,7 @@ func runUpdateCommand(args []string) {
 	fs := flag.NewFlagSet("update", flag.ContinueOnError)
 	check := fs.Bool("check", false, "check for an update without installing")
 	apply := fs.Bool("apply", false, "download, verify and install the latest release")
-	repo := fs.String("repo", updateDefaultRepo, "GitHub repo owner/name")
+	repo := fs.String("repo", effectiveUpdateRepo(""), "GitHub repo owner/name")
 	restart := fs.Bool("restart", false, "restart the service after installing")
 	label := fs.String("service-label", envOr("GEMINI_WEB2API_LABEL", "com.gemini-web2api"), "service label/name to restart")
 	if err := fs.Parse(args); err != nil {
@@ -352,7 +407,8 @@ func envOr(key, fallback string) string {
 
 // autoUpdateOnce checks GitHub and installs a newer release if available.
 func autoUpdateOnce() (string, bool, error) {
-	rel, err := fetchLatestRelease(updateDefaultRepo)
+	repo := effectiveUpdateRepo("")
+	rel, err := fetchLatestRelease(repo)
 	if err != nil {
 		return "", false, err
 	}
@@ -364,7 +420,7 @@ func autoUpdateOnce() (string, bool, error) {
 	if err != nil {
 		return latest, false, err
 	}
-	if err := applyRelease(rel, updateDefaultRepo, exe); err != nil {
+	if err := applyRelease(rel, repo, exe); err != nil {
 		return latest, false, err
 	}
 	return latest, true, nil

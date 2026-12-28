@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"os"
+	"runtime"
 	"strings"
 	"time"
 )
@@ -116,4 +118,79 @@ func handleAdminAudit(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, 200, map[string]interface{}{"items": items})
+}
+
+func handleAdminUpdate(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		repo := effectiveUpdateRepo(r.URL.Query().Get("repo"))
+		rel, err := fetchLatestRelease(repo)
+		if err != nil {
+			writeJSON(w, 502, map[string]interface{}{
+				"current": Version,
+				"repo":    repo,
+				"error":   err.Error(),
+			})
+			return
+		}
+		latest := strings.TrimPrefix(rel.TagName, "v")
+		writeJSON(w, 200, map[string]interface{}{
+			"current":          Version,
+			"latest":           latest,
+			"tag":              rel.TagName,
+			"repo":             repo,
+			"update_available": versionNewer(latest, Version),
+			"asset":            updateAssetName(rel.TagName, runtime.GOOS, runtime.GOARCH),
+		})
+	case http.MethodPost:
+		var body struct {
+			Repo    string `json:"repo"`
+			Restart bool   `json:"restart"`
+		}
+		if r.Body != nil {
+			_ = json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&body)
+		}
+		repo := effectiveUpdateRepo(body.Repo)
+		rel, err := fetchLatestRelease(repo)
+		if err != nil {
+			writeJSON(w, 502, map[string]string{"error": err.Error()})
+			return
+		}
+		latest := strings.TrimPrefix(rel.TagName, "v")
+		if !versionNewer(latest, Version) {
+			writeJSON(w, 200, map[string]interface{}{
+				"ok":      true,
+				"updated": false,
+				"current": Version,
+				"latest":  latest,
+			})
+			return
+		}
+		exe, err := os.Executable()
+		if err != nil {
+			writeJSON(w, 500, map[string]string{"error": err.Error()})
+			return
+		}
+		if err := applyRelease(rel, repo, exe); err != nil {
+			auditAdmin("update_failed", clientIP(r), latest+": "+err.Error())
+			writeJSON(w, 500, map[string]string{"error": err.Error()})
+			return
+		}
+		auditAdmin("update_applied", clientIP(r), Version+" -> "+latest)
+		writeJSON(w, 200, map[string]interface{}{
+			"ok":         true,
+			"updated":    true,
+			"previous":   Version,
+			"installed":  latest,
+			"restarting": body.Restart,
+		})
+		if body.Restart {
+			go func() {
+				time.Sleep(300 * time.Millisecond)
+				os.Exit(0)
+			}()
+		}
+	default:
+		writeJSON(w, 405, map[string]string{"error": "method not allowed"})
+	}
 }

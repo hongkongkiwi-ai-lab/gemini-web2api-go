@@ -11,6 +11,13 @@ func transcribeAudioToolDef() map[string]interface{} {
 		"name": "transcribe_audio",
 		"description": "Transcribe an audio clip with Google Gemini. Supply base64 audio " +
 			"(wav/mp3/etc) and optional language/context. Needs a signed-in account.",
+		"annotations": map[string]interface{}{
+			"title":           "Transcribe Audio",
+			"readOnlyHint":    true,
+			"destructiveHint": false,
+			"idempotentHint":  true,
+			"openWorldHint":   false,
+		},
 		"inputSchema": map[string]interface{}{
 			"type": "object",
 			"properties": map[string]interface{}{

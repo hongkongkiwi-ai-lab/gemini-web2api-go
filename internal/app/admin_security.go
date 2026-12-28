@@ -93,6 +93,20 @@ func clientIP(r *http.Request) string {
 	return strings.TrimSpace(r.RemoteAddr)
 }
 
+// isDirectLoopbackRequest checks that the TCP peer is a loopback address AND
+// no reverse-proxy forwarding headers are present (preventing unauthenticated
+// admin access when exposed behind a local reverse proxy / Cloudflare Tunnel /
+// Tailscale Funnel with empty admin_token).
+func isDirectLoopbackRequest(r *http.Request) bool {
+	for _, h := range []string{"X-Forwarded-For", "X-Real-Ip", "Forwarded", "Cf-Connecting-Ip", "X-Forwarded-Host"} {
+		if strings.TrimSpace(r.Header.Get(h)) != "" {
+			return false
+		}
+	}
+	ip := net.ParseIP(clientIP(r))
+	return ip != nil && ip.IsLoopback()
+}
+
 func sameOriginRequest(r *http.Request) bool {
 	origin := strings.TrimSpace(r.Header.Get("Origin"))
 	if origin == "" {

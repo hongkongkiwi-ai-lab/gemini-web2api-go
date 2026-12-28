@@ -31,7 +31,7 @@ func newSessionToken() string {
 //  3. ?token=<admin_token> query param (for embedded HTML <a href> use)
 func authOK(r *http.Request) bool {
 	if cfg.AdminToken == "" {
-		return true // unauthenticated mode (only safe behind 127.0.0.1)
+		return isDirectLoopbackRequest(r) // unauthenticated mode is strictly direct loopback-only
 	}
 	if c, err := r.Cookie(sessionCookieName); err == nil && validSession(c.Value) {
 		return true
@@ -52,6 +52,10 @@ func authOK(r *http.Request) bool {
 func requireAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !authOK(r) {
+			if cfg.AdminToken == "" {
+				writeJSON(w, 403, map[string]string{"error": "admin_token is required for non-loopback or reverse-proxied requests"})
+				return
+			}
 			writeJSON(w, 401, map[string]string{"error": "unauthorized"})
 			return
 		}

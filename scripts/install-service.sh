@@ -4,6 +4,7 @@ set -euo pipefail
 NAME="gemini-web2api"
 LABEL="com.gemini-web2api"
 SCOPE="user"
+SERVICE_USER=""
 ACTION="install"
 DRY_RUN=0
 PORT=""
@@ -25,6 +26,7 @@ Options:
   --label LABEL      launchd label (default: com.gemini-web2api)
   --user             Install for the current user (default)
   --system           Install system-wide (requires sudo)
+  --run-user USER    Run --system daemon as USER instead of root (default: $SUDO_USER if set)
   --dry-run          Print the generated unit/plist without installing
   --status           Show service status
   --uninstall        Stop and remove the service
@@ -42,6 +44,7 @@ while [ $# -gt 0 ]; do
     --label) LABEL="${2:?}"; shift 2 ;;
     --user) SCOPE="user"; shift ;;
     --system) SCOPE="system"; shift ;;
+    --run-user) SERVICE_USER="${2:?}"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     --status) ACTION="status"; shift ;;
     --uninstall) ACTION="uninstall"; shift ;;
@@ -51,6 +54,9 @@ while [ $# -gt 0 ]; do
 done
 
 if [ "$SCOPE" = "system" ]; then
+  if [ -z "$SERVICE_USER" ] && [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER:-}" != "root" ]; then
+    SERVICE_USER="$SUDO_USER"
+  fi
   BINARY="${BINARY:-/usr/local/bin/gemini-web2api-go}"
   DATA_DIR="${DATA_DIR:-/var/lib/gemini-web2api}"
   if [ "$(uname -s)" = "Darwin" ]; then
@@ -120,6 +126,12 @@ if [ "$OS" = "Darwin" ]; then
     plist="$plist    <string>$esc</string>
 "
   done < <(unit_args)
+  user_plist=""
+  if [ "$SCOPE" = "system" ] && [ -n "$SERVICE_USER" ] && [ "$SERVICE_USER" != "root" ]; then
+    user_plist="  <key>UserName</key>
+  <string>${SERVICE_USER}</string>
+"
+  fi
   plist_content="<?xml version=\"1.0\" encoding=\"UTF-8\"?>
 <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">
 <plist version=\"1.0\">
@@ -129,7 +141,7 @@ if [ "$OS" = "Darwin" ]; then
   <key>ProgramArguments</key>
   <array>
 $plist  </array>
-  <key>WorkingDirectory</key>
+${user_plist}  <key>WorkingDirectory</key>
   <string>$DATA_DIR</string>
   <key>RunAtLoad</key>
   <true/>
@@ -183,6 +195,11 @@ if [ "$OS" = "Linux" ]; then
     args="$args \"$esc\""
   done < <(unit_args)
   args="${args# }"
+  user_unit=""
+  if [ "$SCOPE" = "system" ] && [ -n "$SERVICE_USER" ] && [ "$SERVICE_USER" != "root" ]; then
+    user_unit="User=${SERVICE_USER}
+"
+  fi
   unit="[Unit]
 Description=gemini-web2api-go (Gemini web to OpenAI-compatible API)
 After=network-online.target
@@ -190,7 +207,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=$DATA_DIR
+${user_unit}WorkingDirectory=$DATA_DIR
 ExecStart=$args
 Restart=always
 RestartSec=3

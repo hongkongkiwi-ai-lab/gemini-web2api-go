@@ -197,6 +197,7 @@ func Run() {
 		mux.HandleFunc("/admin/api/logs", requireAuth(handleAdminLogs))
 		mux.HandleFunc("/admin/api/sessions", requireAuth(handleAdminSessions))
 		mux.HandleFunc("/admin/api/audit", requireAuth(handleAdminAudit))
+		mux.HandleFunc("/admin/api/update", requireAuth(handleAdminUpdate))
 		mux.HandleFunc("/admin/api/reset-state", requireAuth(handleAdminResetState))
 	}
 

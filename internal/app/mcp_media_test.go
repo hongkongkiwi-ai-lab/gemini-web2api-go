@@ -86,3 +86,65 @@ func TestMCPVideoTools(t *testing.T) {
 		t.Fatalf("with video: %v", m)
 	}
 }
+
+func TestMCPToolAnnotationsAndMediaCompanionSchemas(t *testing.T) {
+	m := mcpCall(t, "tools/list", map[string]any{})
+	tools := m["tools"].([]interface{})
+	wantReadOnly := map[string]bool{
+		"web_search":       true,
+		"generate_image":   false,
+		"generate_music":   false,
+		"transcribe_audio": true,
+		"create_video_task": false,
+		"get_video_status": true,
+	}
+	for _, raw := range tools {
+		tm := raw.(map[string]interface{})
+		name := tm["name"].(string)
+		ann, ok := tm["annotations"].(map[string]interface{})
+		if !ok {
+			t.Fatalf("tool %s missing annotations", name)
+		}
+		if ann["readOnlyHint"] != wantReadOnly[name] || ann["destructiveHint"] != false {
+			t.Errorf("tool %s annotations = %v", name, ann)
+		}
+		props := tm["inputSchema"].(map[string]interface{})["properties"].(map[string]interface{})
+		if name == "generate_image" {
+			if _, ok := props["aspect_ratio"]; !ok {
+				t.Errorf("generate_image missing aspect_ratio property")
+			}
+			if _, ok := props["resolution"]; !ok {
+				t.Errorf("generate_image missing resolution property")
+			}
+		}
+		if name == "generate_music" {
+			if _, ok := props["vocal_mode"]; !ok {
+				t.Errorf("generate_music missing vocal_mode property")
+			}
+		}
+	}
+}
+
+func TestApplyImageAndMusicCompanionWireSlots(t *testing.T) {
+	imgMC := Models["gemini-image"]
+	applyImageCompanion(&imgMC, imageCompanionOpts{Size: "1792x1024", Quality: "2K"})
+	if len(imgMC.ToolOptions) != 2 || imgMC.ToolOptions[0] != 63 || imgMC.ToolOptions[1] != 81 {
+		t.Fatalf("image ToolOptions = %v, want [63 81]", imgMC.ToolOptions)
+	}
+	if len(imgMC.MediaCompanion) != 2 || imgMC.MediaCompanion[0] != nil {
+		t.Fatalf("image MediaCompanion = %v", imgMC.MediaCompanion)
+	}
+	imgSlot := imgMC.MediaCompanion[1].([]interface{})
+	if len(imgSlot) != 5 || imgSlot[1] != "16:9" || imgSlot[4] != "2K" {
+		t.Fatalf("image MediaCompanion[1] = %v, want [nil 16:9 nil nil 2K]", imgSlot)
+	}
+
+	musMC := Models["gemini-music"]
+	applyMusicCompanion(&musMC, musicCompanionOpts{VocalMode: "instrumental"})
+	if len(musMC.ToolOptions) != 1 || musMC.ToolOptions[0] != 26 {
+		t.Fatalf("music ToolOptions = %v, want [26]", musMC.ToolOptions)
+	}
+	if len(musMC.MediaCompanion) != 3 || musMC.MediaCompanion[2].([]interface{})[1] != 1 {
+		t.Fatalf("music MediaCompanion = %v, want [nil nil [nil 1]]", musMC.MediaCompanion)
+	}
+}

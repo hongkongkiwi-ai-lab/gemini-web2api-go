@@ -133,3 +133,30 @@ func TestAdminLoginRejectsGet(t *testing.T) {
 		t.Fatalf("GET login status = %d, want 405", rec.Code)
 	}
 }
+
+func TestUnauthenticatedAdminRejectsForwardedAndRemoteRequests(t *testing.T) {
+	old := cfg.AdminToken
+	cfg.AdminToken = ""
+	defer func() { cfg.AdminToken = old }()
+
+	direct := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8084/admin/api/stats", nil)
+	direct.RemoteAddr = "127.0.0.1:54321"
+	if !authOK(direct) {
+		t.Fatalf("expected direct loopback request without proxy headers to be permitted when admin_token is empty")
+	}
+
+	for _, hdr := range []string{"X-Forwarded-For", "X-Real-IP", "Forwarded", "CF-Connecting-IP", "X-Forwarded-Host"} {
+		proxied := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8084/admin/api/stats", nil)
+		proxied.RemoteAddr = "127.0.0.1:54321"
+		proxied.Header.Set(hdr, "198.51.100.7")
+		if authOK(proxied) {
+			t.Fatalf("expected %s header to block unauthenticated loopback bypass", hdr)
+		}
+	}
+
+	remote := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8084/admin/api/stats", nil)
+	remote.RemoteAddr = "198.51.100.7:54321"
+	if authOK(remote) {
+		t.Fatalf("expected non-loopback RemoteAddr to be rejected when admin_token is empty")
+	}
+}

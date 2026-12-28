@@ -5,6 +5,8 @@ import (
 	"crypto/cipher"
 	"crypto/sha256"
 	"encoding/hex"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -115,5 +117,53 @@ func TestServiceRendering(t *testing.T) {
 		if !strings.Contains(unit, want) {
 			t.Errorf("systemd unit missing %q\n%s", want, unit)
 		}
+	}
+
+	plistUser := launchdPlistContent(serviceOptions{
+		binary: "/opt/gw/bin", config: "/etc/gw/config.json",
+		dataDir: "/var/lib/gw", label: "com.test.gw", system: true, user: "andy", group: "staff",
+	})
+	for _, want := range []string{"<key>UserName</key>\n  <string>andy</string>", "<key>GroupName</key>\n  <string>staff</string>"} {
+		if !strings.Contains(plistUser, want) {
+			t.Errorf("plist with user/group missing %q\n%s", want, plistUser)
+		}
+	}
+	unitUser := systemdUnitContent(serviceOptions{
+		binary: "/usr/local/bin/gw", config: "/etc/gw/config.json",
+		dataDir: "/var/lib/gw", name: "gemini-web2api", system: true, user: "andy", group: "staff",
+	})
+	for _, want := range []string{"User=andy", "Group=staff"} {
+		if !strings.Contains(unitUser, want) {
+			t.Errorf("systemd unit with user/group missing %q\n%s", want, unitUser)
+		}
+	}
+}
+
+func TestEffectiveUpdateRepoAndStagedBinaryVerify(t *testing.T) {
+	t.Setenv("GEMINI_WEB2API_UPDATE_REPO", "")
+	if got := effectiveUpdateRepo(""); got != "hongkongkiwi-ai-lab/gemini-web2api-go" {
+		t.Fatalf("default effectiveUpdateRepo = %q", got)
+	}
+	t.Setenv("GEMINI_WEB2API_UPDATE_REPO", "custom/fork-repo")
+	if got := effectiveUpdateRepo(""); got != "custom/fork-repo" {
+		t.Fatalf("env override effectiveUpdateRepo = %q", got)
+	}
+	if got := effectiveUpdateRepo("explicit/repo"); got != "explicit/repo" {
+		t.Fatalf("explicit effectiveUpdateRepo = %q", got)
+	}
+
+	badBin := filepath.Join(t.TempDir(), "broken-bin")
+	if err := os.WriteFile(badBin, []byte("#!/bin/sh\necho broken\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyStagedBinary(badBin); err == nil {
+		t.Fatalf("expected verifyStagedBinary to reject failing binary")
+	}
+	goodBin := filepath.Join(t.TempDir(), "good-bin")
+	if err := os.WriteFile(goodBin, []byte("#!/bin/sh\necho gemini-web2api-go v4.38.0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyStagedBinary(goodBin); err != nil {
+		t.Fatalf("expected verifyStagedBinary to accept valid version output: %v", err)
 	}
 }

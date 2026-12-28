@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -22,6 +23,8 @@ type serviceOptions struct {
 	port    int
 	label   string
 	name    string
+	user    string
+	group   string
 	system  bool
 	dryRun  bool
 }
@@ -47,6 +50,8 @@ func runServiceCommand(args []string) {
 	fs.IntVar(&opts.port, "port", 0, "override config port")
 	fs.StringVar(&opts.label, "label", opts.label, "launchd label (macOS)")
 	fs.StringVar(&opts.name, "name", opts.name, "systemd unit name (Linux)")
+	fs.StringVar(&opts.user, "user", "", "service account user for --system (default: SUDO_USER if set)")
+	fs.StringVar(&opts.group, "group", "", "service account group for --system")
 	fs.BoolVar(&opts.system, "system", false, "install system-wide (requires root/sudo)")
 	fs.BoolVar(&opts.dryRun, "dry-run", false, "print the generated unit/plist without installing")
 	if err := fs.Parse(args[1:]); err != nil {
@@ -69,6 +74,8 @@ Flags:
   --port PORT        Override the config port
   --label LABEL      launchd label on macOS (default com.gemini-web2api)
   --name NAME        systemd unit name on Linux (default gemini-web2api)
+  --user USER        Run --system service as USER instead of root (default: $SUDO_USER if set)
+  --group GROUP      Run --system service with primary GROUP
   --system           Install system-wide (LaunchDaemon / system systemd unit; needs sudo)
   --dry-run          Print the generated plist/unit without installing
 
@@ -89,6 +96,11 @@ func fillServiceDefaults(o *serviceOptions) {
 		}
 	}
 	if o.system {
+		if o.user == "" {
+			if su := strings.TrimSpace(os.Getenv("SUDO_USER")); su != "" && su != "root" {
+				o.user = su
+			}
+		}
 		if o.dataDir == "" {
 			o.dataDir = "/var/lib/gemini-web2api"
 		}
@@ -166,9 +178,24 @@ func launchdPlistContent(o serviceOptions) string {
 		addArg(fmt.Sprintf("%d", o.port))
 	}
 	envHome := o.dataDir
-	if !o.system {
+	if o.system && o.user != "" && o.user != "root" {
+		if u, err := user.Lookup(o.user); err == nil && u.HomeDir != "" {
+			envHome = u.HomeDir
+		}
+	} else if !o.system {
 		if h, err := os.UserHomeDir(); err == nil {
 			envHome = h
+		}
+	}
+	var userKeys strings.Builder
+	if o.system && o.user != "" && o.user != "root" {
+		userKeys.WriteString("  <key>UserName</key>\n  <string>")
+		userKeys.WriteString(xmlEscape(o.user))
+		userKeys.WriteString("</string>\n")
+		if o.group != "" {
+			userKeys.WriteString("  <key>GroupName</key>\n  <string>")
+			userKeys.WriteString(xmlEscape(o.group))
+			userKeys.WriteString("</string>\n")
 		}
 	}
 	logPath := serviceLogPath(o)
@@ -181,7 +208,7 @@ func launchdPlistContent(o serviceOptions) string {
   <key>ProgramArguments</key>
   <array>
 %s  </array>
-  <key>WorkingDirectory</key>
+%s  <key>WorkingDirectory</key>
   <string>%s</string>
   <key>RunAtLoad</key>
   <true/>
@@ -198,7 +225,7 @@ func launchdPlistContent(o serviceOptions) string {
   </dict>
 </dict>
 </plist>
-`, xmlEscape(o.label), args.String(), xmlEscape(o.dataDir), xmlEscape(logPath), xmlEscape(logPath), xmlEscape(envHome))
+`, xmlEscape(o.label), args.String(), userKeys.String(), xmlEscape(o.dataDir), xmlEscape(logPath), xmlEscape(logPath), xmlEscape(envHome))
 }
 
 func systemdArg(s string) string {
@@ -217,6 +244,13 @@ func systemdUnitContent(o serviceOptions) string {
 	if o.system {
 		wanted = "multi-user.target"
 	}
+	var userDirectives strings.Builder
+	if o.system && o.user != "" && o.user != "root" {
+		fmt.Fprintf(&userDirectives, "User=%s\n", o.user)
+		if o.group != "" {
+			fmt.Fprintf(&userDirectives, "Group=%s\n", o.group)
+		}
+	}
 	return fmt.Sprintf(`[Unit]
 Description=gemini-web2api-go (Gemini web to OpenAI-compatible API)
 After=network-online.target
@@ -224,14 +258,14 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=%s
+%sWorkingDirectory=%s
 ExecStart=%s
 Restart=always
 RestartSec=3
 
 [Install]
 WantedBy=%s
-`, o.dataDir, args, wanted)
+`, userDirectives.String(), o.dataDir, args, wanted)
 }
 
 func runService(o serviceOptions) error {

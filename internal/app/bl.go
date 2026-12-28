@@ -101,3 +101,40 @@ func refreshBL(proxyURL string) {
 		logf("[bl] 更新为 %s（配置里钉的是 %s）", got, rtCfg().GeminiBL)
 	}
 }
+
+// refreshBLSync synchronously refreshes cfb2h when upstream rejects a stale bl
+// with HTTP 405, returning the newly fetched bl (or current fallback).
+func refreshBLSync(proxyURL string) string {
+	if !rtCfg().GeminiBLAuto {
+		return rtCfg().GeminiBL
+	}
+	blMu.Lock()
+	if blFetching {
+		blMu.Unlock()
+		// Wait briefly for in-flight refresh to finish.
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			time.Sleep(50 * time.Millisecond)
+			blMu.RLock()
+			done := !blFetching
+			val := blFetched
+			blMu.RUnlock()
+			if done && val != "" {
+				return val
+			}
+		}
+		return currentBL(proxyURL)
+	}
+	blFetching = true
+	blMu.Unlock()
+
+	refreshBL(proxyURL)
+
+	blMu.RLock()
+	val := blFetched
+	blMu.RUnlock()
+	if val != "" {
+		return val
+	}
+	return rtCfg().GeminiBL
+}

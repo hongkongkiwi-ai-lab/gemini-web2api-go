@@ -14,14 +14,15 @@ import (
 func TestImageGenerations(t *testing.T) {
 	old := imageGenerateCall
 	var gotModel, gotPrompt string
-	imageGenerateCall = func(modelName, prompt string, images []pendingUpload) (string, *StreamResult, error) {
-		gotModel, gotPrompt = modelName, prompt
+	var gotOpts imageCompanionOpts
+	imageGenerateCall = func(modelName, prompt string, images []pendingUpload, opts imageCompanionOpts) (string, *StreamResult, error) {
+		gotModel, gotPrompt, gotOpts = modelName, prompt, opts
 		return "", &StreamResult{Artifacts: []MediaArtifact{{Mime: "image/png", Data: []byte("pngdata")}}}, nil
 	}
 	t.Cleanup(func() { imageGenerateCall = old })
 
 	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodPost, "/v1/images/generations", strings.NewReader(`{"model":"gpt-image-1","prompt":"a cat","response_format":"b64_json"}`))
+	req := httptest.NewRequest(http.MethodPost, "/v1/images/generations", strings.NewReader(`{"model":"gpt-image-1","prompt":"a cat","size":"1792x1024","quality":"hd","response_format":"b64_json"}`))
 	handleImageGenerations(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
@@ -34,6 +35,9 @@ func TestImageGenerations(t *testing.T) {
 	}
 	if gotModel != "gpt-image-1" || !strings.Contains(gotPrompt, "a cat") {
 		t.Errorf("captured model=%q prompt=%q", gotModel, gotPrompt)
+	}
+	if gotOpts.Size != "1792x1024" || gotOpts.Quality != "hd" {
+		t.Errorf("captured opts=%+v, want size=1792x1024 quality=hd", gotOpts)
 	}
 }
 
@@ -49,7 +53,7 @@ func TestImageGenerationsRejectsN(t *testing.T) {
 func TestImageEditsMultipart(t *testing.T) {
 	old := imageGenerateCall
 	var gotImages []pendingUpload
-	imageGenerateCall = func(modelName, prompt string, images []pendingUpload) (string, *StreamResult, error) {
+	imageGenerateCall = func(modelName, prompt string, images []pendingUpload, opts imageCompanionOpts) (string, *StreamResult, error) {
 		gotImages = images
 		return "", &StreamResult{Artifacts: []MediaArtifact{{Mime: "image/png", Data: []byte("edited")}}}, nil
 	}
