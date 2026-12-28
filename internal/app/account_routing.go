@@ -22,7 +22,7 @@ type accountRoute struct {
 
 func validPlan(plan string) bool {
 	switch plan {
-	case "free", "paid", "plus", "pro", "ultra":
+	case "free", "paid", "plus", "pro", "ultra", "workspace":
 		return true
 	}
 	return false
@@ -74,10 +74,12 @@ func (ar AccountRouting) plan(id int64, strict bool) string {
 	if plan := ar.Accounts[id]; plan != "" || strict {
 		return plan
 	}
-	// Observations are hints for prefer mode only. Unknown, workspace and
-	// stale observations must never authorize a strict route.
+	// Observations are hints for prefer mode only. Unknown and stale
+	// observations must never authorize a strict route.
 	if tier, ok := seenTier.Load(id); ok {
 		switch n := tier.(int); {
+		case n == tierWorkspace:
+			return "workspace"
 		case n == 1:
 			return "free"
 		case n == 6:

@@ -206,6 +206,9 @@ func accountSetStatus(id int64, status string) error {
 		return fmt.Errorf("非法状态 %q", status)
 	}
 	_, err := getDB().Exec(`UPDATE accounts SET status=? WHERE id=?`, status, id)
+	if err == nil && status == "enabled" {
+		clearAccountBlocked(id)
+	}
 	return err
 }
 
@@ -621,6 +624,7 @@ func markAccountResult(id int64, ok bool, errStr string) {
 		return
 	}
 	if ok {
+		clearAccountBlocked(id)
 		_, _ = getDB().Exec(
 			`UPDATE accounts SET last_ok_at=?, fail_count=0, last_error='' WHERE id=?`,
 			time.Now().Unix(), id)
@@ -797,6 +801,17 @@ func checkAccountCookie(a CookieAccount) CookieCheck {
 
 // explainCookieFailure 把底层错误翻成运维看得懂的结论。
 func explainCookieFailure(err error) string {
+	var se *appPageStatusError
+	if errors.As(err, &se) {
+		switch se.BlockKind {
+		case appPageBlockSuspended:
+			return "账号被封禁或停用：Google 将 /app 重定向至账号停用页（" + se.Location + "）"
+		case appPageBlockConsent:
+			return "账号需要确认隐私/条款：请先在浏览器打开 gemini.google.com 完成同意页（" + se.Location + "）"
+		case appPageBlockUnavailable:
+			return "该账号或当前地区不可用 Gemini：可能受地区/年龄或 Workspace 管理员策略限制（" + se.Location + "）"
+		}
+	}
 	msg := err.Error()
 	switch {
 	case strings.Contains(msg, "no SNlM0e"):
@@ -928,6 +943,13 @@ func markXSRFFailure(id int64, err error) {
 		return
 	}
 	if xsrfErrBlamesCookie(err) {
+		var se *appPageStatusError
+		if errors.As(err, &se) {
+			switch se.BlockKind {
+			case appPageBlockSuspended, appPageBlockConsent, appPageBlockUnavailable:
+				markAccountBlocked(id, string(se.BlockKind), se.Error(), accountBlockCooldown)
+			}
+		}
 		markAccountResult(id, false, err.Error())
 	}
 }
@@ -953,7 +975,7 @@ func loginRedirectWhileAlive(id int64, err error) bool {
 	if !errors.As(err, &se) || se.MissingOSID {
 		return false
 	}
-	if se.Status < 300 || se.Status >= 400 || !strings.HasPrefix(se.Location, "accounts.google.com") {
+	if se.BlockKind != appPageBlockLogin {
 		return false
 	}
 	return sessionProvenAlive(id)
@@ -962,9 +984,10 @@ func loginRedirectWhileAlive(id int64, err error) bool {
 // xsrfErrBlamesCookie 判断取 XSRF（抓 /app）失败是不是 cookie 的错。
 //
 // 只有这几种算：页面打开了但没有 SNlM0e（被当匿名）、401/403、3xx 跳到
-// accounts.google.com（登录页）。网络层错误（EOF、超时、代理连不上）、跳
-// /sorry、429、5xx 都是出口或上游的问题，算进 fail_count 会让好号在断网或
-// 代理抖动时连续 3 次被自动停用。
+// accounts.google.com（登录页或账号停用）、consent.google.com（同意页）、
+// gemini.google.com/unavailable（账号或地区不可用）。网络层错误（EOF、超时、
+// 代理连不上）、跳 /sorry、429、5xx 都是出口或上游的问题，算进 fail_count 会让
+// 好号在断网或代理抖动时连续 3 次被自动停用。
 func xsrfErrBlamesCookie(err error) bool {
 	if err == nil {
 		return false
@@ -979,8 +1002,11 @@ func xsrfErrBlamesCookie(err error) bool {
 	switch {
 	case se.Status == 401 || se.Status == 403:
 		return true
-	case se.Status >= 300 && se.Status < 400:
-		return strings.HasPrefix(se.Location, "accounts.google.com")
+	case se.BlockKind == appPageBlockLogin ||
+		se.BlockKind == appPageBlockSuspended ||
+		se.BlockKind == appPageBlockConsent ||
+		se.BlockKind == appPageBlockUnavailable:
+		return true
 	}
 	return false
 }
@@ -1090,6 +1116,7 @@ func accountSync(label string, authuser int, cookie string) (accountSyncResult, 
 		c, status, hit.ID); err != nil {
 		return accountSyncResult{}, err
 	}
+	clearAccountBlocked(hit.ID)
 	if reenable {
 		logf("[cookie] 账号 #%d 收到新 cookie，已从自动停用中恢复", hit.ID)
 	}

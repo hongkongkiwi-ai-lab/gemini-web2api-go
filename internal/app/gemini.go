@@ -1200,7 +1200,11 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 		if !hasContentFrame(string(raw)) && !videoAccepted(mc.Tool, string(raw)) && !gifAccepted(mc.Tool, string(raw)) {
 			if hasBardError(string(raw), 1061) {
 				lastErr = errAccountNoGemini
-				logf("账号 #%d 回 1061（Gemini 对这个号不可用），不重试", cookieID)
+				if cookieID > 0 {
+					markAccountBlocked(cookieID, string(appPageBlockUnavailable), errAccountNoGemini.Error(), accountBlockCooldown)
+					markAccountResult(cookieID, false, errAccountNoGemini.Error())
+				}
+				logf("账号 #%d 回 1061（Gemini 对这个号不可用），已隔离并停止本号重试", cookieID)
 				break
 			}
 			// 不是出口的问题，不记代理健康度

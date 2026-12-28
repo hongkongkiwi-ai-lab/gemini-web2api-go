@@ -52,25 +52,43 @@ func cookieAcctView(a CookieAccount) map[string]interface{} {
 	case a.LastOkAt == 0:
 		health = "unknown"
 	}
+	blockEntry, isBlocked := accountBlockInfo(a.ID)
+	cooling := accountCoolingModels(a.ID)
+	state := accountStateSummary(a, isBlocked, cooling)
+	plan := cfg.AccountRouting.plan(a.ID, false)
+	tier := 0
+	if v, ok := seenTier.Load(a.ID); ok {
+		tier = v.(int)
+	}
+	blockUntil := int64(0)
+	if isBlocked {
+		blockUntil = blockEntry.Until.Unix()
+	}
 	return map[string]interface{}{
-		"id":           a.ID,
-		"label":        a.Label,
-		"status":       a.Status,
-		"health":       health,
-		"note":         a.Note,
-		"created_at":   a.CreatedAt,
-		"last_used_at": a.LastUsedAt,
-		"last_ok_at":   a.LastOkAt,
-		"last_error":   a.LastError,
-		"fail_count":   a.FailCount,
-		"cookie_count": len(names),
-		"key_cookies":  key,
-		"sapisid_tail": tail,
-		"has_1psidts":  nameSet["__Secure-1PSIDTS"],
-		"has_osid":     nameSet["OSID"],
-		"proxy_id":     a.ProxyID,
-		"proxy_name":   proxyNameByID(a.ProxyID),
-		"authuser":     a.AuthUser,
+		"id":             a.ID,
+		"label":          a.Label,
+		"status":         a.Status,
+		"health":         health,
+		"state":          state,
+		"plan":           plan,
+		"tier":           tier,
+		"block_reason":   blockEntry.Reason,
+		"block_until":    blockUntil,
+		"cooling_models": cooling,
+		"note":           a.Note,
+		"created_at":     a.CreatedAt,
+		"last_used_at":   a.LastUsedAt,
+		"last_ok_at":     a.LastOkAt,
+		"last_error":     a.LastError,
+		"fail_count":     a.FailCount,
+		"cookie_count":   len(names),
+		"key_cookies":    key,
+		"sapisid_tail":   tail,
+		"has_1psidts":    nameSet["__Secure-1PSIDTS"],
+		"has_osid":       nameSet["OSID"],
+		"proxy_id":       a.ProxyID,
+		"proxy_name":     proxyNameByID(a.ProxyID),
+		"authuser":       a.AuthUser,
 	}
 }
 
