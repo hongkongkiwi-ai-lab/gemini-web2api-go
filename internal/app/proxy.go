@@ -461,7 +461,7 @@ func validateProxyURL(s string) error {
 	return nil
 }
 
-var proxySecretRe = regexp.MustCompile(`(?i)\b((?:https?|socks5h?)://)([^/\s@]+)@`)
+var proxySecretRe = regexp.MustCompile(`(?i)\b((?:https?|socks5h?)://)([^\s/]+)@`)
 
 // maskProxyURL masks embedded userinfo credentials in a proxy URL for safe display
 // in Admin API/UI responses and logs.
@@ -480,7 +480,10 @@ func maskProxyURL(raw string) string {
 	} else {
 		masked += "***@"
 	}
-	masked += u.Host + u.RequestURI()
+	masked += u.Host + u.EscapedPath()
+	if u.RawQuery != "" {
+		masked += "?" + u.RawQuery
+	}
 	return masked
 }
 

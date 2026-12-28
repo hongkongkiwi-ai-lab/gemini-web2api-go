@@ -202,8 +202,10 @@ func aggregateBucket(start, span int64, target string) {
 		}
 		tx, err := getDB().Begin()
 		if err != nil {
+			logf("[stats] begin daily tx failed: %v", err)
 			return
 		}
+		defer tx.Rollback()
 		for k, a := range dgroups {
 			p50 := 0
 			if a.p50N > 0 {
@@ -213,32 +215,44 @@ func aggregateBucket(start, span int64, target string) {
 			if a.p95N > 0 {
 				p95 = a.p95Sum / a.p95N
 			}
-			_, _ = tx.Exec(upsert("stats_daily",
+			if _, err := tx.Exec(upsert("stats_daily",
 				[]string{"bucket", "model", "proxy_id", "requests", "successes", "failures",
 					"total_ms", "p50_ms", "p95_ms", "prompt_tokens", "output_tokens"},
 				[]string{"bucket", "model", "proxy_id"}),
 				start, k.model, k.proxy,
-				a.count, a.success, a.fail, a.totalMs, p50, p95, a.promptT, a.outT)
+				a.count, a.success, a.fail, a.totalMs, p50, p95, a.promptT, a.outT); err != nil {
+				logf("[stats] upsert stats_daily failed: %v", err)
+				return
+			}
 		}
-		_ = tx.Commit()
+		if err := tx.Commit(); err != nil {
+			logf("[stats] commit daily tx failed: %v", err)
+		}
 		return
 	}
 
 	// hourly bucket commit
 	tx, err := getDB().Begin()
 	if err != nil {
+		logf("[stats] begin hourly tx failed: %v", err)
 		return
 	}
+	defer tx.Rollback()
 	for k, a := range groups {
 		p50, p95 := percentiles(a.latencies)
-		_, _ = tx.Exec(upsert("stats_hourly",
+		if _, err := tx.Exec(upsert("stats_hourly",
 			[]string{"bucket", "model", "proxy_id", "requests", "successes", "failures",
 				"total_ms", "p50_ms", "p95_ms", "prompt_tokens", "output_tokens"},
 			[]string{"bucket", "model", "proxy_id"}),
 			start, k.model, k.proxy,
-			a.count, a.success, a.fail, a.totalMs, p50, p95, a.promptT, a.outT)
+			a.count, a.success, a.fail, a.totalMs, p50, p95, a.promptT, a.outT); err != nil {
+			logf("[stats] upsert stats_hourly failed: %v", err)
+			return
+		}
 	}
-	_ = tx.Commit()
+	if err := tx.Commit(); err != nil {
+		logf("[stats] commit hourly tx failed: %v", err)
+	}
 }
 
 func percentiles(latencies []int) (p50, p95 int) {
@@ -271,4 +285,7 @@ func retentionSweep() {
 		logf("[retention] purged %d old request rows", n)
 	}
 	_, _ = getDB().Exec(`DELETE FROM sessions WHERE expires_at < ?`, time.Now().Unix())
+	// Prune hourly rollups older than 30 days (daily rollups are kept) and admin audit older than 90 days.
+	_, _ = getDB().Exec(`DELETE FROM stats_hourly WHERE bucket < ?`, time.Now().Unix()-30*86400)
+	_, _ = getDB().Exec(`DELETE FROM admin_audit WHERE ts < ?`, time.Now().Unix()-90*86400)
 }

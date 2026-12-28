@@ -107,16 +107,68 @@ func isDirectLoopbackRequest(r *http.Request) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
+// stripAdminCORS wraps a ResponseWriter so that /admin/* endpoints never emit
+// Access-Control-Allow-Origin: * (which writeJSON sets for /v1/* API routes).
+type noCORSResponseWriter struct {
+	http.ResponseWriter
+	wroteHeader bool
+}
+
+func stripAdminCORS(w http.ResponseWriter) http.ResponseWriter {
+	if _, ok := w.(*noCORSResponseWriter); ok {
+		return w
+	}
+	return &noCORSResponseWriter{ResponseWriter: w}
+}
+
+func (w *noCORSResponseWriter) WriteHeader(code int) {
+	if !w.wroteHeader {
+		w.wroteHeader = true
+		w.Header().Del("Access-Control-Allow-Origin")
+		w.Header().Del("Access-Control-Allow-Headers")
+		w.Header().Del("Access-Control-Allow-Methods")
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *noCORSResponseWriter) Write(b []byte) (int, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	return w.ResponseWriter.Write(b)
+}
+
+func (w *noCORSResponseWriter) Flush() {
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (w *noCORSResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
 func sameOriginRequest(r *http.Request) bool {
-	origin := strings.TrimSpace(r.Header.Get("Origin"))
-	if origin == "" {
-		return true
+	if sfs := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")); sfs != "" {
+		if !strings.EqualFold(sfs, "same-origin") && !strings.EqualFold(sfs, "none") {
+			return false
+		}
 	}
-	u, err := url.Parse(origin)
-	if err != nil || u.Host == "" {
-		return false
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		u, err := url.Parse(origin)
+		if err != nil || u.Host == "" {
+			return false
+		}
+		return strings.EqualFold(u.Host, r.Host)
 	}
-	return strings.EqualFold(u.Host, r.Host)
+	if ref := strings.TrimSpace(r.Header.Get("Referer")); ref != "" {
+		u, err := url.Parse(ref)
+		if err != nil || u.Host == "" {
+			return false
+		}
+		return strings.EqualFold(u.Host, r.Host)
+	}
+	return true
 }
 
 func mutatingMethod(method string) bool {

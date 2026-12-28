@@ -192,6 +192,10 @@ func fileSHA256(path string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
+const maxUpdateDownloadBytes = 256 << 20 // 256 MiB
+
+var updateApplyMu sync.Mutex
+
 func downloadToFile(url, dest string) error {
 	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, url, nil)
 	if err != nil {
@@ -210,9 +214,14 @@ func downloadToFile(url, dest string) error {
 	if err != nil {
 		return err
 	}
-	if _, err := io.Copy(f, resp.Body); err != nil {
+	n, err := io.Copy(f, io.LimitReader(resp.Body, maxUpdateDownloadBytes+1))
+	if err != nil {
 		f.Close()
 		return err
+	}
+	if n > maxUpdateDownloadBytes {
+		f.Close()
+		return fmt.Errorf("download %s exceeds %d byte limit", url, maxUpdateDownloadBytes)
 	}
 	return f.Close()
 }
@@ -240,6 +249,8 @@ func copyFileMode(src, dst string, mode os.FileMode) error {
 // applyRelease downloads the matching release asset, verifies its checksum and
 // atomically replaces the running executable (keeping a .bak copy).
 func applyRelease(rel latestRelease, repo, exePath string) error {
+	updateApplyMu.Lock()
+	defer updateApplyMu.Unlock()
 	assetName := updateAssetName(rel.TagName, runtime.GOOS, runtime.GOARCH)
 	var assetURL string
 	for _, a := range rel.Assets {
@@ -328,6 +339,7 @@ func verifyStagedBinary(binPath string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, binPath, "--version")
+	cmd.Env = []string{}
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("%v (%s)", err, strings.TrimSpace(string(out)))

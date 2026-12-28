@@ -260,6 +260,7 @@ func handleImageEdits(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
 	if err := r.ParseMultipartForm(16 << 20); err != nil {
 		writeOpenAIImageError(w, http.StatusBadRequest, "invalid_request_error", "invalid multipart form: "+err.Error())
 		return

@@ -77,9 +77,9 @@ ensure_config() {
   mkdir -p "$(dirname "$CONFIG")" "$DATA_DIR"
   chmod 700 "$DATA_DIR" 2>/dev/null || true
   if [ -f "$REPO_DIR/config.example.json" ]; then
-    cp "$REPO_DIR/config.example.json" "$CONFIG"
+    (umask 077 && cp "$REPO_DIR/config.example.json" "$CONFIG")
   else
-    cat > "$CONFIG" <<JSON
+    (umask 077 && cat > "$CONFIG" <<JSON
 {
   "port": 8083,
   "host": "127.0.0.1",
@@ -88,6 +88,7 @@ ensure_config() {
   "admin_token": ""
 }
 JSON
+    )
   fi
   chmod 600 "$CONFIG"
   if [ "$SCOPE" = "system" ] && [ -n "$SERVICE_USER" ] && [ "$SERVICE_USER" != "root" ]; then

@@ -1,7 +1,9 @@
 package app
 
 import (
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -240,13 +242,27 @@ func insertRequest(r *RequestRow) {
 
 // Sessions ───────────────────────────────────────────────────────────────────
 
+func hashSessionToken(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
 func createSession(token string, ttl time.Duration) {
 	now := time.Now().Unix()
+	hashed := hashSessionToken(token)
 	_, err := getDB().Exec(upsert("sessions", []string{"token", "created_at", "expires_at"}, []string{"token"}),
-		token, now, now+int64(ttl.Seconds()))
+		hashed, now, now+int64(ttl.Seconds()))
 	if err != nil {
 		logf("[db] session insert failed: %v", err)
 	}
+	_, _ = getDB().Exec(`DELETE FROM sessions WHERE expires_at <= ?`, now)
+}
+
+func deleteSession(token string) {
+	if token == "" {
+		return
+	}
+	_, _ = getDB().Exec(`DELETE FROM sessions WHERE token=? OR token=?`, hashSessionToken(token), token)
 }
 
 func validSession(token string) bool {
@@ -254,7 +270,7 @@ func validSession(token string) bool {
 		return false
 	}
 	var exp int64
-	err := getDB().QueryRow(`SELECT expires_at FROM sessions WHERE token=?`, token).Scan(&exp)
+	err := getDB().QueryRow(`SELECT expires_at FROM sessions WHERE token=?`, hashSessionToken(token)).Scan(&exp)
 	if err != nil {
 		return false
 	}

@@ -46,6 +46,11 @@ type videoJob struct {
 	convKept bool
 }
 
+const (
+	maxVideoJobs      = 32
+	maxVideoJobsBytes = 512 << 20 // 512 MiB cap for in-memory MP4 buffers
+)
+
 var (
 	videoJobs   = map[string]*videoJob{}
 	videoJobsMu sync.Mutex
@@ -53,6 +58,7 @@ var (
 
 func putVideoJob(j *videoJob) {
 	videoJobsMu.Lock()
+	defer videoJobsMu.Unlock()
 	// 顺手清掉 2 小时前的旧任务，别让内存里越堆越多。
 	cutoff := time.Now().Unix() - 2*3600
 	for id, old := range videoJobs {
@@ -61,7 +67,34 @@ func putVideoJob(j *videoJob) {
 		}
 	}
 	videoJobs[j.ID] = j
-	videoJobsMu.Unlock()
+	evictVideoJobsLocked()
+}
+
+func evictVideoJobsLocked() {
+	for {
+		var totalBytes int64
+		for _, j := range videoJobs {
+			totalBytes += int64(len(j.mp4))
+		}
+		if len(videoJobs) <= maxVideoJobs && totalBytes <= maxVideoJobsBytes {
+			return
+		}
+		var oldestID string
+		var oldestAt int64
+		for id, j := range videoJobs {
+			if j.Status == "queued" || j.Status == "in_progress" {
+				continue
+			}
+			if oldestID == "" || j.CreatedAt < oldestAt {
+				oldestID = id
+				oldestAt = j.CreatedAt
+			}
+		}
+		if oldestID == "" {
+			return
+		}
+		delete(videoJobs, oldestID)
+	}
 }
 
 // videoJobView 在锁里拷一份任务给响应序列化用。任务一建好后台 goroutine 就在改它
@@ -84,6 +117,7 @@ func handleCreateVideo(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 405, map[string]any{"error": map[string]string{"message": "method not allowed"}})
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
 	var req map[string]any
 	var fileRef *pendingUpload
 	if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data") {
@@ -91,6 +125,9 @@ func handleCreateVideo(w http.ResponseWriter, r *http.Request) {
 		if err := r.ParseMultipartForm(maxImageBytes + 1<<20); err != nil {
 			writeJSON(w, 400, map[string]any{"error": map[string]string{"message": "bad multipart body: " + err.Error()}})
 			return
+		}
+		if r.MultipartForm != nil {
+			defer r.MultipartForm.RemoveAll()
 		}
 		req = map[string]any{}
 		for k, v := range r.MultipartForm.Value {
@@ -340,12 +377,14 @@ func finishVideoJob(j *videoJob, mp4 []byte, mime, errStr string) {
 	}
 	j.Seconds = mp4Duration(mp4)
 	j.Status = "completed"
+	evictVideoJobsLocked()
 }
 
 // handleExtendVideo 处理 POST /v1/videos/{id}/extend: continue a finished video in its
 // own Gemini conversation (like replying "continue…" to the video in the web app).
 // Runs on the same account that made the parent; that account's quota is used.
 func handleExtendVideo(w http.ResponseWriter, r *http.Request, parentID string) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
 	var req map[string]any
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, 400, map[string]any{"error": map[string]string{"message": "bad json body"}})

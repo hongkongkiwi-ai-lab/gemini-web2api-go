@@ -1,13 +1,15 @@
 package app
 
 import (
+	"context"
 	"encoding/base64"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
-
-	fhttp "github.com/bogdanfinn/fhttp"
+	"time"
 )
 
 // 读图 / 读视频：把客户端传来的图片或视频上传成附件，再在对话里引用。
@@ -231,7 +233,109 @@ func decodeDataURL(src string, idx int) (pendingUpload, error) {
 
 // fetchImage 下载远程图片。走跟正式请求同一个出口：图从别的 IP 拉、对话从这个 IP 发，
 // 除了慢一点没别的好处，还多暴露一个出口。
+// isBlockedMediaIP rejects loopback, RFC1918 private, link-local (including cloud
+// metadata 169.254.169.254), multicast, unspecified, and CGNAT (100.64.0.0/10) IPs
+// to prevent SSRF via user-supplied image_url/video_url/input_reference URLs.
+func isBlockedMediaIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	if v4 := ip.To4(); v4 != nil {
+		ip = v4
+		// 100.64.0.0/10 (RFC 6598 shared address space / Tailscale / CGNAT)
+		if v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127 {
+			return true
+		}
+	}
+	return ip.IsLoopback() ||
+		ip.IsPrivate() ||
+		ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() ||
+		ip.IsMulticast() ||
+		ip.IsUnspecified()
+}
+
+func validateMediaFetchURL(raw string) (*url.URL, error) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return nil, fmt.Errorf("invalid url: %w", err)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return nil, fmt.Errorf("unsupported scheme %q", u.Scheme)
+	}
+	host := strings.TrimSpace(u.Hostname())
+	if host == "" {
+		return nil, fmt.Errorf("empty host")
+	}
+	lower := strings.ToLower(host)
+	if lower == "localhost" || strings.HasSuffix(lower, ".localhost") ||
+		strings.HasSuffix(lower, ".local") || strings.HasSuffix(lower, ".internal") {
+		return nil, fmt.Errorf("blocked host %q", host)
+	}
+	if ip := net.ParseIP(host); ip != nil && isBlockedMediaIP(ip) {
+		return nil, fmt.Errorf("blocked IP %q", host)
+	}
+	return u, nil
+}
+
+func safeMediaDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("no IP addresses for host %q", host)
+	}
+	dialer := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
+	var allowed []net.IP
+	for _, ia := range ips {
+		if isBlockedMediaIP(ia.IP) {
+			return nil, fmt.Errorf("blocked private/internal IP %s for host %q", ia.IP, host)
+		}
+		allowed = append(allowed, ia.IP)
+	}
+	var lastErr error
+	for _, ip := range allowed {
+		conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+	}
+	return nil, lastErr
+}
+
+func safeMediaCheckRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 5 {
+		return fmt.Errorf("too many redirects")
+	}
+	if _, err := validateMediaFetchURL(req.URL.String()); err != nil {
+		return fmt.Errorf("redirect blocked: %w", err)
+	}
+	return nil
+}
+
+func newDirectSafeMediaClient() *http.Client {
+	return &http.Client{
+		Timeout: time.Duration(rtCfg().RequestTimeout) * time.Second,
+		Transport: &http.Transport{
+			DialContext:           safeMediaDialContext,
+			TLSHandshakeTimeout:   15 * time.Second,
+			ResponseHeaderTimeout: 30 * time.Second,
+			DisableKeepAlives:     true,
+		},
+		CheckRedirect: safeMediaCheckRedirect,
+	}
+}
+
 func fetchImage(src, proxyURL string, idx int) (pendingUpload, error) {
+	if _, err := validateMediaFetchURL(src); err != nil {
+		return pendingUpload{}, fmt.Errorf("image %d: %w", idx, err)
+	}
 	if proxyURL == "" {
 		resolved, _, err := resolveSecondaryProxy(0)
 		if err != nil {
@@ -239,52 +343,49 @@ func fetchImage(src, proxyURL string, idx int) (pendingUpload, error) {
 		}
 		proxyURL = resolved
 	}
-	var body []byte
-	var ctype string
-	if proxyURL != "" {
-		req, err := http.NewRequest("GET", src, nil)
-		if err != nil {
-			return pendingUpload{}, err
-		}
-		applyChromeHeaders(req)
-		resp, err := getStdlibClient(proxyURL).Do(req)
-		if err != nil {
-			return pendingUpload{}, fmt.Errorf("image %d: fetch failed: %w", idx, err)
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode != 200 {
-			return pendingUpload{}, fmt.Errorf("image %d: fetch returned HTTP %d", idx, resp.StatusCode)
-		}
-		ctype = resp.Header.Get("Content-Type")
-		body, err = io.ReadAll(io.LimitReader(resp.Body, maxImageBytes+1))
-		if err != nil {
-			return pendingUpload{}, err
-		}
-	} else {
-		req, err := fhttp.NewRequest("GET", src, nil)
-		if err != nil {
-			return pendingUpload{}, err
-		}
-		applyBrowserFHeaders(req)
-		resp, err := getTLSClient().Do(req)
-		if err != nil {
-			return pendingUpload{}, fmt.Errorf("image %d: fetch failed: %w", idx, err)
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode != 200 {
-			return pendingUpload{}, fmt.Errorf("image %d: fetch returned HTTP %d", idx, resp.StatusCode)
-		}
-		ctype = resp.Header.Get("Content-Type")
-		body, err = io.ReadAll(io.LimitReader(resp.Body, maxImageBytes+1))
-		if err != nil {
-			return pendingUpload{}, err
-		}
+	req, err := http.NewRequest("GET", src, nil)
+	if err != nil {
+		return pendingUpload{}, err
 	}
+	applyChromeHeaders(req)
+	var client *http.Client
+	if proxyURL != "" {
+		base := getStdlibClient(proxyURL)
+		c := *base
+		c.CheckRedirect = safeMediaCheckRedirect
+		client = &c
+	} else {
+		client = newDirectSafeMediaClient()
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return pendingUpload{}, fmt.Errorf("image %d: fetch failed: %w", idx, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return pendingUpload{}, fmt.Errorf("image %d: fetch returned HTTP %d", idx, resp.StatusCode)
+	}
+	ctype := strings.TrimSpace(resp.Header.Get("Content-Type"))
 	if i := strings.Index(ctype, ";"); i > 0 {
-		ctype = ctype[:i]
+		ctype = strings.TrimSpace(ctype[:i])
+	}
+	ctype = strings.ToLower(ctype)
+	limit := int64(maxImageBytes + 1)
+	if strings.HasPrefix(ctype, "video/") {
+		limit = int64(maxVideoBytes + 1)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, limit))
+	if err != nil {
+		return pendingUpload{}, err
+	}
+	if ctype == "" || ctype == "application/octet-stream" {
+		ctype = strings.ToLower(http.DetectContentType(body))
+		if i := strings.Index(ctype, ";"); i > 0 {
+			ctype = strings.TrimSpace(ctype[:i])
+		}
 	}
 	if !strings.HasPrefix(ctype, "image/") && !strings.HasPrefix(ctype, "video/") {
-		ctype = "image/png"
+		return pendingUpload{}, fmt.Errorf("image %d: unsupported content-type %q", idx, ctype)
 	}
 	return newMediaUpload(body, ctype, idx)
 }

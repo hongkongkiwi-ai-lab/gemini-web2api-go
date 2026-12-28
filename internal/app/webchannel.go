@@ -598,12 +598,12 @@ func doWebChannelRequest(r wcRequest, proxyURL string, onLine func(string) error
 	select {
 	case <-getReady:
 	case e := <-getErr:
-		return 0, nil, 0, setCookie, e
+		return 0, nil, 0, snapshotCookies(), e
 	case <-ctx.Done():
-		return 0, nil, 0, setCookie, fmt.Errorf("processSession 下行没建立（%s）: %w", timeout, errUpstreamTimeout)
+		return 0, nil, 0, snapshotCookies(), fmt.Errorf("processSession 下行没建立（%s）: %w", timeout, errUpstreamTimeout)
 	}
 	if err := post(0, ofs0); err != nil {
-		return 0, nil, 0, setCookie, err
+		return 0, nil, 0, snapshotCookies(), err
 	}
 
 	// 4) 收下行，直到结束帧。正文（ofs=1）要等下行回了对 ofs=0 的确认（[[]]）再发：
@@ -625,7 +625,7 @@ func doWebChannelRequest(r wcRequest, proxyURL string, onLine func(string) error
 		case <-ackTimer.C:
 			if !promptSent {
 				if err := sendPrompt(); err != nil {
-					return 0, nil, 0, setCookie, err
+					return 0, nil, 0, snapshotCookies(), err
 				}
 			}
 			continue
@@ -633,11 +633,11 @@ func doWebChannelRequest(r wcRequest, proxyURL string, onLine func(string) error
 			if !ok {
 				select {
 				case e := <-getErr:
-					return 0, []byte(raw.String()), ttfbOr(ttfb, sendAt), setCookie, e
+					return 0, []byte(raw.String()), ttfbOr(ttfb, sendAt), snapshotCookies(), e
 				default:
 				}
 				if ctx.Err() != nil {
-					return 0, []byte(raw.String()), ttfbOr(ttfb, sendAt), setCookie,
+					return 0, []byte(raw.String()), ttfbOr(ttfb, sendAt), snapshotCookies(),
 						fmt.Errorf("processSession 超时（%s）: %w", timeout, errUpstreamTimeout)
 				}
 				return 200, []byte(raw.String()), ttfbOr(ttfb, sendAt), snapshotCookies(), nil

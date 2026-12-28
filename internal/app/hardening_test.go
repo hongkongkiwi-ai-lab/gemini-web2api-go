@@ -2,6 +2,7 @@ package app
 
 import (
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -202,7 +203,7 @@ func TestTOTPReplayAndAuthBypassAndLogoutCSRF(t *testing.T) {
 	}
 	sess := newSessionToken()
 	createSession(sess, time.Minute)
-	t.Cleanup(func() { _, _ = getDB().Exec(`DELETE FROM sessions WHERE token=?`, sess) })
+	t.Cleanup(func() { deleteSession(sess) })
 	rec = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8083/admin/api/logout", nil)
 	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: sess})
@@ -210,5 +211,165 @@ func TestTOTPReplayAndAuthBypassAndLogoutCSRF(t *testing.T) {
 	handleAdminLogout(rec, req)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("cross-origin POST logout status=%d, want 403", rec.Code)
+	}
+}
+
+func TestAdminCORSStrippedAndOpenLoopbackCSRF(t *testing.T) {
+	oldToken, oldTOTP := cfg.AdminToken, cfg.AdminTOTPSecret
+	cfg.AdminToken, cfg.AdminTOTPSecret = "", ""
+	t.Cleanup(func() { cfg.AdminToken, cfg.AdminTOTPSecret = oldToken, oldTOTP })
+
+	h := requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	})
+
+	// Same-origin loopback GET succeeds and must NOT emit wildcard CORS header.
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8083/admin/api/stats", nil)
+	req.RemoteAddr = "127.0.0.1:54321"
+	h(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("loopback GET status=%d, want 200", rec.Code)
+	}
+	if acao := rec.Header().Get("Access-Control-Allow-Origin"); acao != "" {
+		t.Fatalf("admin endpoint emitted Access-Control-Allow-Origin=%q", acao)
+	}
+
+	// Cross-origin POST in open-loopback mode must be blocked (CSRF).
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8083/admin/api/proxies", strings.NewReader(`{}`))
+	req.RemoteAddr = "127.0.0.1:54321"
+	req.Header.Set("Origin", "https://evil.example")
+	h(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("cross-origin open-loopback POST status=%d, want 403", rec.Code)
+	}
+
+	// Sec-Fetch-Site: cross-site without Origin must also be blocked.
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8083/admin/api/proxies", strings.NewReader(`{}`))
+	req.RemoteAddr = "127.0.0.1:54321"
+	req.Header.Set("Sec-Fetch-Site", "cross-site")
+	h(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("Sec-Fetch-Site cross-site POST status=%d, want 403", rec.Code)
+	}
+
+	// handleAdminLogin must reject when no admin auth is configured.
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8083/admin/api/login", strings.NewReader(`{}`))
+	req.RemoteAddr = "127.0.0.1:54321"
+	handleAdminLogin(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("open-loopback login status=%d, want 403", rec.Code)
+	}
+}
+
+func TestMediaFetchSSRFValidation(t *testing.T) {
+	blockedURLs := []string{
+		"http://127.0.0.1:8083/admin/api/cookies",
+		"http://localhost:8083/admin/api/cookies",
+		"http://[::1]:8083/admin/api/cookies",
+		"http://169.254.169.254/latest/meta-data/",
+		"http://10.0.0.1/internal",
+		"http://192.168.1.1/router",
+		"http://100.64.0.1/tailscale",
+		"http://service.local/secret",
+		"http://metadata.internal/secret",
+		"file:///etc/passwd",
+		"ftp://example.com/img.png",
+	}
+	for _, u := range blockedURLs {
+		if _, err := validateMediaFetchURL(u); err == nil {
+			t.Errorf("validateMediaFetchURL(%q) unexpectedly succeeded", u)
+		}
+	}
+	if _, err := validateMediaFetchURL("https://example.com/photo.png"); err != nil {
+		t.Errorf("validateMediaFetchURL(public https) failed: %v", err)
+	}
+	if !isBlockedMediaIP(net.ParseIP("100.100.100.100")) {
+		t.Error("expected CGNAT IP 100.100.100.100 to be blocked")
+	}
+	if isBlockedMediaIP(net.ParseIP("8.8.8.8")) {
+		t.Error("expected public IP 8.8.8.8 to be allowed")
+	}
+}
+
+func TestSessionTokenHashedInSQLite(t *testing.T) {
+	raw := newSessionToken()
+	createSession(raw, time.Minute)
+	t.Cleanup(func() { deleteSession(raw) })
+
+	if !validSession(raw) {
+		t.Fatal("validSession returned false for freshly created session")
+	}
+	var rawCount int
+	if err := getDB().QueryRow(`SELECT COUNT(*) FROM sessions WHERE token=?`, raw).Scan(&rawCount); err != nil {
+		t.Fatal(err)
+	}
+	if rawCount != 0 {
+		t.Fatal("raw plaintext session token was stored in SQLite")
+	}
+	var hashedCount int
+	if err := getDB().QueryRow(`SELECT COUNT(*) FROM sessions WHERE token=?`, hashSessionToken(raw)).Scan(&hashedCount); err != nil {
+		t.Fatal(err)
+	}
+	if hashedCount != 1 {
+		t.Fatalf("expected 1 hashed session row, got %d", hashedCount)
+	}
+	deleteSession(raw)
+	if validSession(raw) {
+		t.Fatal("session still valid after deleteSession")
+	}
+}
+
+func TestAPIKeyCORSPreflightOptionsAllowed(t *testing.T) {
+	oldKey := getAPIKey()
+	apiKeyRuntime.Store("secret-api-key")
+	t.Cleanup(func() { apiKeyRuntime.Store(oldKey) })
+
+	next := func(w http.ResponseWriter, r *http.Request) {
+		t.Fatal("OPTIONS preflight should not invoke protected handler")
+	}
+	for name, mw := range map[string]func(http.HandlerFunc) http.HandlerFunc{
+		"openai":    requireAPIKey,
+		"anthropic": requireAPIKeyAnthropic,
+	} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodOptions, "/v1/messages", nil)
+		req.Header.Set("Origin", "https://app.example.com")
+		mw(next)(rec, req)
+		if rec.Code != http.StatusNoContent {
+			t.Errorf("%s OPTIONS preflight status=%d, want 204", name, rec.Code)
+		}
+	}
+}
+
+func TestMergeAccountSetCookiePreservesConcurrentRotation(t *testing.T) {
+	id := addTestAccount(t, "merge-cookie-race")
+	initial := "__Secure-1PSID=sid1; __Secure-1PSIDTS=ts-old; __Secure-1PSIDCC=cc-old; NID=nid1"
+	if _, err := getDB().Exec(`UPDATE accounts SET cookie=? WHERE id=?`, initial, id); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate background rotate refreshing 1PSIDTS to ts-new.
+	merged1 := mergeAccountSetCookie(id, []string{"__Secure-1PSIDTS=ts-new; Path=/"})
+	if !strings.Contains(merged1, "__Secure-1PSIDTS=ts-new") {
+		t.Fatalf("first merge failed: merged=%q", merged1)
+	}
+	// Simulate an in-flight request finishing with only a new 1PSIDCC (stale snapshot would have had ts-old).
+	merged2 := mergeAccountSetCookie(id, []string{"__Secure-1PSIDCC=cc-new; Path=/"})
+	if !strings.Contains(merged2, "__Secure-1PSIDTS=ts-new") || !strings.Contains(merged2, "__Secure-1PSIDCC=cc-new") {
+		t.Fatalf("concurrent rotation lost: %q", merged2)
+	}
+}
+
+func TestProxySecretRedactionAndMaskNoTrailingSlash(t *testing.T) {
+	got := redactProxySecrets("dial failed via http://user:p@ss@1.2.3.4:8080/path")
+	if strings.Contains(got, "p@ss") {
+		t.Fatalf("password with @ leaked: %q", got)
+	}
+	masked := maskProxyURL("http://user:p@ss@1.2.3.4:8080")
+	if masked != "http://user:***@1.2.3.4:8080" {
+		t.Fatalf("maskProxyURL=%q, want http://user:***@1.2.3.4:8080", masked)
 	}
 }

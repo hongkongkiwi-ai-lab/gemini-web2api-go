@@ -2,8 +2,11 @@ package app
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"math"
 	"net/http"
+	"strconv"
 	"strings"
 )
 
@@ -190,6 +193,10 @@ func writeAnthropicError(w http.ResponseWriter, status int, typ, message string)
 
 func requireAPIKeyAnthropic(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodOptions {
+			handleOptions(w, r)
+			return
+		}
 		if !apiKeyOK(r) {
 			writeAnthropicError(w, http.StatusUnauthorized, "authentication_error",
 				"Invalid API key. Set x-api-key or Authorization: Bearer <key>.")
@@ -596,7 +603,8 @@ func handleAnthropicMessages(w http.ResponseWriter, r *http.Request) {
 	ka.Stop()
 	if err != nil {
 		status := http.StatusBadGateway
-		if _, ok := err.(*ModelDowngradedError); ok {
+		var mde *ModelDowngradedError
+		if errors.As(err, &mde) {
 			status = http.StatusTooManyRequests
 		}
 		recordRequest("messages", modelName, prompt, "", res, status, err.Error(), stream)
@@ -610,7 +618,10 @@ func handleAnthropicMessages(w http.ResponseWriter, r *http.Request) {
 		case errorIs(err, &RateLimitError{}):
 			writeAnthropicError(w, http.StatusTooManyRequests, "rate_limit_error", err.Error())
 		case err != nil:
-			if _, ok := err.(*ModelDowngradedError); ok {
+			if mde != nil {
+				if mde.RetryAfter > 0 {
+					w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(mde.RetryAfter.Seconds()))))
+				}
 				writeAnthropicError(w, http.StatusTooManyRequests, "rate_limit_error", err.Error())
 			} else {
 				writeAnthropicError(w, http.StatusBadGateway, "api_error", "upstream error: "+err.Error())

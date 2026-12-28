@@ -13,7 +13,11 @@ import (
 )
 
 func adminSessionID(token string) string {
-	sum := sha256.Sum256([]byte(token))
+	norm := token
+	if !strings.HasPrefix(norm, "sha256:") {
+		norm = hashSessionToken(norm)
+	}
+	sum := sha256.Sum256([]byte(norm))
 	return hex.EncodeToString(sum[:8])
 }
 
@@ -24,8 +28,15 @@ func auditAdmin(action, ip, detail string) {
 
 func handleAdminSessions(w http.ResponseWriter, r *http.Request) {
 	currentToken := ""
+	currentHashed := ""
 	if c, err := r.Cookie(sessionCookieName); err == nil {
 		currentToken = c.Value
+		if currentToken != "" {
+			currentHashed = hashSessionToken(currentToken)
+		}
+	}
+	isCurrent := func(tok string) bool {
+		return tok != "" && (tok == currentHashed || tok == currentToken)
 	}
 	switch r.Method {
 	case http.MethodGet:
@@ -48,7 +59,7 @@ func handleAdminSessions(w http.ResponseWriter, r *http.Request) {
 			}
 			items = append(items, map[string]interface{}{
 				"id": adminSessionID(token), "created_at": created, "expires_at": expires,
-				"current": token == currentToken, "token_preview": preview,
+				"current": isCurrent(token), "token_preview": preview,
 			})
 		}
 		writeJSON(w, 200, map[string]interface{}{"sessions": items})
@@ -81,7 +92,7 @@ func handleAdminSessions(w http.ResponseWriter, r *http.Request) {
 				if adminSessionID(tok) != id {
 					continue
 				}
-			} else if tok == currentToken {
+			} else if isCurrent(tok) {
 				continue // revoke all other sessions by default
 			}
 			_, _ = getDB().Exec(`DELETE FROM sessions WHERE token=?`, tok)

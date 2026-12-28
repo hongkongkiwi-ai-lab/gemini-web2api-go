@@ -540,9 +540,12 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
 	for attempt := 0; attempt < rtCfg().RetryAttempts; attempt++ {
 		statusCode, raw, ttfb, setCookie, err := doGeminiRequest(endpoint, body, geminiHeaders, proxyURL, lineCB)
 		if len(setCookie) > 0 && conv.cookie != "" {
-			if merged := mergeSetCookie(conv.cookie, setCookie); merged != conv.cookie {
+			if conv.accountID > 0 {
+				if merged := mergeAccountSetCookie(conv.accountID, setCookie); merged != "" {
+					conv.cookie = merged
+				}
+			} else if merged := mergeSetCookie(conv.cookie, setCookie); merged != conv.cookie {
 				conv.cookie = merged
-				updateAccountCookie(conv.accountID, merged)
 			}
 		}
 		// 降级：同一个号重试还是降级，直接交给上层（见 gemini.go 同一处）。

@@ -55,6 +55,7 @@ func authOK(r *http.Request) bool {
 
 func requireAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		w = stripAdminCORS(w)
 		if !authOK(r) {
 			if cfg.AdminToken == "" {
 				writeJSON(w, 403, map[string]string{"error": "admin_token is required for non-loopback or reverse-proxied requests"})
@@ -63,9 +64,9 @@ func requireAuth(next http.HandlerFunc) http.HandlerFunc {
 			writeJSON(w, 401, map[string]string{"error": "unauthorized"})
 			return
 		}
-		// Cookie-authenticated mutations must be same-origin (CSRF guard).
-		// Bearer/query-token callers (scripts, the browser extension) are exempt.
-		if mutatingMethod(r.Method) && requestUsesCookieAuth(r) && !sameOriginRequest(r) {
+		// Cookie-authenticated and open-loopback mutations must be same-origin (CSRF guard).
+		// Bearer/query-token callers (scripts, the browser extension) are exempt when admin_token is set.
+		if mutatingMethod(r.Method) && (cfg.AdminToken == "" || requestUsesCookieAuth(r)) && !sameOriginRequest(r) {
 			writeJSON(w, 403, map[string]string{"error": "cross-origin request rejected"})
 			return
 		}
@@ -74,8 +75,17 @@ func requireAuth(next http.HandlerFunc) http.HandlerFunc {
 }
 
 func handleAdminLogin(w http.ResponseWriter, r *http.Request) {
+	w = stripAdminCORS(w)
 	if r.Method != http.MethodPost {
 		writeJSON(w, 405, map[string]string{"error": "method not allowed"})
+		return
+	}
+	if cfg.AdminToken == "" && cfg.AdminTOTPSecret == "" {
+		writeJSON(w, 403, map[string]string{"error": "admin login is not configured"})
+		return
+	}
+	if !sameOriginRequest(r) {
+		writeJSON(w, 403, map[string]string{"error": "cross-origin request rejected"})
 		return
 	}
 	ip := clientIP(r)
@@ -84,7 +94,7 @@ func handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 429, map[string]string{"error": "too many attempts"})
 		return
 	}
-	body, err := io.ReadAll(r.Body)
+	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<16))
 	if err != nil {
 		writeJSON(w, 400, map[string]string{"error": "bad body"})
 		return
@@ -97,50 +107,57 @@ func handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]string{"error": "bad json"})
 		return
 	}
-	if cfg.AdminToken != "" && subtle.ConstantTimeCompare([]byte(req.Token), []byte(cfg.AdminToken)) != 1 {
+	tokenOK := cfg.AdminToken == "" || subtle.ConstantTimeCompare([]byte(req.Token), []byte(cfg.AdminToken)) == 1
+	totpOK := cfg.AdminTOTPSecret == "" || verifyTOTP(cfg.AdminTOTPSecret, req.TOTP, time.Now())
+	if !tokenOK || !totpOK {
 		adminLoginGuard.fail(ip, time.Now())
-		auditAdmin("login_failed", ip, "bad_token")
-		writeJSON(w, 401, map[string]string{"error": "invalid token"})
-		return
-	}
-	if cfg.AdminTOTPSecret != "" && !verifyTOTP(cfg.AdminTOTPSecret, req.TOTP, time.Now()) {
-		adminLoginGuard.fail(ip, time.Now())
-		auditAdmin("login_failed", ip, "bad_totp")
-		writeJSON(w, 401, map[string]string{"error": "invalid TOTP code"})
+		if !tokenOK {
+			auditAdmin("login_failed", ip, "bad_token")
+		} else {
+			auditAdmin("login_failed", ip, "bad_totp")
+		}
+		msg := "invalid credentials"
+		if cfg.AdminTOTPSecret != "" {
+			msg = "invalid credentials (token or TOTP)"
+		}
+		writeJSON(w, 401, map[string]string{"error": msg})
 		return
 	}
 	adminLoginGuard.reset(ip)
 	auditAdmin("login_ok", ip, "")
 	tok := newSessionToken()
 	createSession(tok, sessionTTL)
+	isSecure := r.TLS != nil || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookieName,
 		Value:    tok,
 		Path:     "/",
 		MaxAge:   int(sessionTTL.Seconds()),
 		HttpOnly: true,
-		Secure:   r.TLS != nil,
+		Secure:   isSecure,
 		SameSite: http.SameSiteLaxMode,
 	})
 	writeJSON(w, 200, map[string]bool{"ok": true})
 }
 
 func handleAdminLogout(w http.ResponseWriter, r *http.Request) {
+	w = stripAdminCORS(w)
 	if r.Method != http.MethodPost {
 		writeJSON(w, 405, map[string]string{"error": "method not allowed"})
 		return
 	}
-	if requestUsesCookieAuth(r) && !sameOriginRequest(r) {
+	if (cfg.AdminToken == "" || requestUsesCookieAuth(r)) && !sameOriginRequest(r) {
 		writeJSON(w, 403, map[string]string{"error": "cross-origin request rejected"})
 		return
 	}
-	if c, err := r.Cookie(sessionCookieName); err == nil {
-		_, _ = getDB().Exec(`DELETE FROM sessions WHERE token=?`, c.Value)
+	if c, err := r.Cookie(sessionCookieName); err == nil && c.Value != "" {
+		deleteSession(c.Value)
 	}
 	auditAdmin("logout", clientIP(r), "")
+	isSecure := r.TLS != nil || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
 	http.SetCookie(w, &http.Cookie{
 		Name: sessionCookieName, Value: "", Path: "/", MaxAge: -1,
-		HttpOnly: true, Secure: r.TLS != nil, SameSite: http.SameSiteLaxMode,
+		HttpOnly: true, Secure: isSecure, SameSite: http.SameSiteLaxMode,
 	})
 	writeJSON(w, 200, map[string]bool{"ok": true})
 }
@@ -321,10 +338,16 @@ func handleAdminTimeseries(w http.ResponseWriter, r *http.Request) {
 // /admin/api/requests?limit=50&offset=0&model=...&status=...
 func handleAdminRequests(w http.ResponseWriter, r *http.Request) {
 	limit := atoiDefault(r.URL.Query().Get("limit"), 50)
+	if limit <= 0 {
+		limit = 50
+	}
 	if limit > 500 {
 		limit = 500
 	}
 	offset := atoiDefault(r.URL.Query().Get("offset"), 0)
+	if offset < 0 {
+		offset = 0
+	}
 	model := r.URL.Query().Get("model")
 	status := r.URL.Query().Get("status")
 
@@ -456,8 +479,8 @@ func handleAdminProxies(w http.ResponseWriter, r *http.Request) {
 			URL    string `json:"url"`
 			Weight int    `json:"weight"`
 		}
-		body, _ := io.ReadAll(r.Body)
-		if err := json.Unmarshal(body, &p); err != nil {
+		body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+		if err != nil || json.Unmarshal(body, &p) != nil {
 			writeJSON(w, 400, map[string]string{"error": "bad json"})
 			return
 		}
@@ -611,8 +634,8 @@ func handleAdminProxyItem(w http.ResponseWriter, r *http.Request) {
 			Weight  *int   `json:"weight"`
 			Enabled *bool  `json:"enabled"`
 		}
-		body, _ := io.ReadAll(r.Body)
-		if err := json.Unmarshal(body, &p); err != nil {
+		body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+		if err != nil || json.Unmarshal(body, &p) != nil {
 			writeJSON(w, 400, map[string]string{"error": "bad json"})
 			return
 		}
@@ -691,8 +714,8 @@ func handleAdminAPIKey(w http.ResponseWriter, r *http.Request) {
 		var p struct {
 			Key string `json:"key"`
 		}
-		body, _ := io.ReadAll(r.Body)
-		if err := json.Unmarshal(body, &p); err != nil {
+		body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+		if err != nil || json.Unmarshal(body, &p) != nil {
 			writeJSON(w, 400, map[string]string{"error": "bad json"})
 			return
 		}

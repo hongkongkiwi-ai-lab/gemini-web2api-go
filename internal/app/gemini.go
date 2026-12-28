@@ -1106,9 +1106,8 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 			statusCode, raw, ttfb, setCookie, err = doGeminiRequest(endpoint, body, geminiHeaders, proxyURL, lineCB)
 		}
 		if len(setCookie) > 0 && cookieID > 0 {
-			if merged := mergeSetCookie(cookieStr, setCookie); merged != cookieStr {
+			if merged := mergeAccountSetCookie(cookieID, setCookie); merged != "" {
 				cookieStr = merged
-				updateAccountCookie(cookieID, merged)
 			}
 		}
 		// 降级不是出口或 cookie 的错，也不该重试：同一个号再发一次还是降级。

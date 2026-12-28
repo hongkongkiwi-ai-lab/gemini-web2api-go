@@ -128,6 +128,10 @@ func apiKeyOK(r *http.Request) bool {
 
 func requireAPIKey(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodOptions {
+			handleOptions(w, r)
+			return
+		}
 		if !apiKeyOK(r) {
 			writeJSON(w, 401, map[string]interface{}{
 				"error": map[string]string{

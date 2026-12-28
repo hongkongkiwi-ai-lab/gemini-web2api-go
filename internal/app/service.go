@@ -293,7 +293,7 @@ RestartSec=3
 
 [Install]
 WantedBy=%s
-`, userDirectives.String(), o.dataDir, args, wanted)
+`, userDirectives.String(), systemdArg(o.dataDir), args, wanted)
 }
 
 func runService(o serviceOptions) error {

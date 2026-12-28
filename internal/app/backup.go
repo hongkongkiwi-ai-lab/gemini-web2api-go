@@ -46,18 +46,49 @@ func backupSQLiteTo(dbPath, dest string) error {
 	if _, err := os.Stat(dest); err == nil {
 		return fmt.Errorf("destination already exists: %s", dest)
 	}
-	if err := os.MkdirAll(filepath.Dir(dest), 0o700); err != nil {
+	destDir := filepath.Dir(dest)
+	if err := os.MkdirAll(destDir, 0o700); err != nil {
 		return err
 	}
-	conn, err := sql.Open("sqlite", dbPath)
+	// Stage VACUUM INTO inside a private 0700 temp directory so the backup file is
+	// never world-readable before chmod 0600 (even under default umask 0022).
+	stageDir, err := os.MkdirTemp(destDir, ".backup-stage-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(stageDir)
+	_ = os.Chmod(stageDir, 0o700)
+	stageFile := filepath.Join(stageDir, "gemini.db")
+
+	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)", dbPath)
+	conn, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
-	if _, err := conn.Exec(`VACUUM INTO ` + sqliteQuotePath(dest)); err != nil {
+	if _, err := conn.Exec(`VACUUM INTO ` + sqliteQuotePath(stageFile)); err != nil {
 		return fmt.Errorf("VACUUM INTO failed: %w", err)
 	}
-	return os.Chmod(dest, 0o600)
+	if err := os.Chmod(stageFile, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(stageFile, dest)
+}
+
+func isBackupTimestampDir(name string) bool {
+	// Matches YYYYMMDD-HHMMSS (15 chars).
+	if len(name) != 15 || name[8] != '-' {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		if i == 8 {
+			continue
+		}
+		if name[i] < '0' || name[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func pruneBackupDirs(root string, keep int) {
@@ -70,9 +101,10 @@ func pruneBackupDirs(root string, keep int) {
 	}
 	var dirs []string
 	for _, e := range entries {
-		if e.IsDir() {
-			dirs = append(dirs, e.Name())
+		if !e.IsDir() || !isBackupTimestampDir(e.Name()) {
+			continue
 		}
+		dirs = append(dirs, e.Name())
 	}
 	sort.Strings(dirs)
 	if len(dirs) <= keep {
@@ -165,35 +197,54 @@ func runRestoreCommand(args []string) {
 		os.Exit(1)
 	}
 	// Verify backup SQLite integrity before overwriting the live DB.
-	if checkDB, err := sql.Open("sqlite", fmt.Sprintf("file:%s?mode=ro", backupDB)); err == nil {
-		var integrity string
-		qerr := checkDB.QueryRow(`PRAGMA integrity_check`).Scan(&integrity)
-		_ = checkDB.Close()
-		if qerr != nil || integrity != "ok" {
-			fmt.Fprintf(os.Stderr, "restore: backup failed PRAGMA integrity_check (err=%v, result=%q)\n", qerr, integrity)
-			os.Exit(1)
-		}
+	checkDB, err := sql.Open("sqlite", fmt.Sprintf("file:%s?mode=ro", backupDB))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "restore: failed to open backup for integrity check: %v\n", err)
+		os.Exit(1)
+	}
+	var integrity string
+	qerr := checkDB.QueryRow(`PRAGMA integrity_check`).Scan(&integrity)
+	_ = checkDB.Close()
+	if qerr != nil || integrity != "ok" {
+		fmt.Fprintf(os.Stderr, "restore: backup failed PRAGMA integrity_check (err=%v, result=%q)\n", qerr, integrity)
+		os.Exit(1)
 	}
 	// Keep a safety snapshot if a current database exists.
 	if _, err := os.Stat(dbPath); err == nil {
-		_ = backupSQLiteTo(dbPath, fmt.Sprintf("%s.pre-restore-%s", dbPath, time.Now().Format("20060102-150405")))
+		snapPath := fmt.Sprintf("%s.pre-restore-%s", dbPath, time.Now().Format("20060102-150405"))
+		if err := backupSQLiteTo(dbPath, snapPath); err != nil {
+			fmt.Fprintf(os.Stderr, "restore: failed to create pre-restore safety snapshot: %v\n", err)
+			os.Exit(1)
+		}
 	}
 	tmp := filepath.Join(filepath.Dir(dbPath), ".restore-"+randHex(8))
 	if err := copyFileMode(backupDB, tmp, 0o600); err != nil {
 		fmt.Fprintf(os.Stderr, "restore: %v\n", err)
 		os.Exit(1)
 	}
+	// Remove stale WAL/SHM sidecars before and after swapping so old frames
+	// cannot replay onto the restored DB.
+	_ = os.Remove(dbPath + "-wal")
+	_ = os.Remove(dbPath + "-shm")
 	if err := os.Rename(tmp, dbPath); err != nil {
 		_ = os.Remove(tmp)
 		fmt.Fprintf(os.Stderr, "restore: %v\n", err)
 		os.Exit(1)
 	}
-	// Remove stale WAL/SHM sidecars so old frames cannot corrupt the restored DB.
 	_ = os.Remove(dbPath + "-wal")
 	_ = os.Remove(dbPath + "-shm")
 	if cfgFile := backupConfigPath(*configPath); cfgFile != "" {
 		if _, err := os.Stat(filepath.Join(src, "config.json")); err == nil {
-			_ = copyFileMode(filepath.Join(src, "config.json"), cfgFile, 0o600)
+			cfgTmp := filepath.Join(filepath.Dir(cfgFile), ".config-restore-"+randHex(8))
+			if err := copyFileMode(filepath.Join(src, "config.json"), cfgTmp, 0o600); err != nil {
+				fmt.Fprintf(os.Stderr, "restore: config restore failed: %v\n", err)
+				os.Exit(1)
+			}
+			if err := os.Rename(cfgTmp, cfgFile); err != nil {
+				_ = os.Remove(cfgTmp)
+				fmt.Fprintf(os.Stderr, "restore: config rename failed: %v\n", err)
+				os.Exit(1)
+			}
 		}
 	}
 	fmt.Printf("restored %s -> %s (restart the service)\n", backupDB, dbPath)

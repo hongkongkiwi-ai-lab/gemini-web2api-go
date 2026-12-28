@@ -196,11 +196,16 @@ func accountByID(id int64) *CookieAccount {
 
 // accountDelete 删除一条并清理关联内存状态。
 func accountDelete(id int64) error {
+	var oldCookie string
+	_ = getDB().QueryRow(`SELECT cookie FROM accounts WHERE id=?`, id).Scan(&oldCookie)
 	_, err := getDB().Exec(`DELETE FROM accounts WHERE id=?`, id)
 	if err == nil {
 		clearAccountBlocked(id)
 		clearCheckDead(id)
 		clearAccountDowngrades(id)
+		if oldCookie != "" {
+			invalidateXSRF(oldCookie)
+		}
 	}
 	return err
 }
@@ -583,6 +588,7 @@ func pickCookieAccountWhere(skip map[int64]bool, accept func(*CookieAccount) boo
 		return nil, false
 	}
 	defer rows.Close()
+	var picked *CookieAccount
 	for rows.Next() {
 		var a CookieAccount
 		if err := rows.Scan(&a.ID, &a.Label, &a.Cookie, &a.Status, &a.Note,
@@ -592,10 +598,19 @@ func pickCookieAccountWhere(skip map[int64]bool, accept func(*CookieAccount) boo
 		if skip[a.ID] || (accept != nil && !accept(&a)) {
 			continue
 		}
-		_, _ = getDB().Exec(`UPDATE accounts SET last_used_at=? WHERE id=?`, time.Now().Unix(), a.ID)
-		return &a, true
+		picked = &a
+		break
 	}
-	return nil, false
+	// Close the read cursor before issuing the UPDATE so SQLite doesn't hold an
+	// active reader while acquiring a write connection under pickMu.
+	_ = rows.Close()
+	if picked == nil {
+		return nil, false
+	}
+	if _, err := getDB().Exec(`UPDATE accounts SET last_used_at=? WHERE id=?`, time.Now().Unix(), picked.ID); err != nil {
+		logf("[cookie] 更新账号 #%d last_used_at 失败: %v", picked.ID, err)
+	}
+	return picked, true
 }
 
 // markCookieByStatus 按上游返回回写 cookie 健康度。
@@ -911,8 +926,13 @@ func cookieIdentity(cookie string) string {
 			psid = kv[1]
 		}
 	}
+	if sapisid == "" && psid == "" {
+		return ""
+	}
 	return sapisid + "|" + psid
 }
+
+var cookieWriteMu sync.Mutex
 
 // updateAccountCookie 把刷新后的 cookie 写回账号。
 //
@@ -924,14 +944,48 @@ func updateAccountCookie(id int64, cookie string) {
 	if id <= 0 || cookie == "" {
 		return
 	}
+	cookieWriteMu.Lock()
+	defer cookieWriteMu.Unlock()
 	var cur string
-	if err := getDB().QueryRow(`SELECT cookie FROM accounts WHERE id=?`, id).Scan(&cur); err == nil {
-		if got, want := cookieIdentity(cookie), cookieIdentity(cur); got != want {
-			logf("[cookie] 账号 #%d 的刷新结果身份对不上，已丢弃不写回", id)
-			return
-		}
+	if err := getDB().QueryRow(`SELECT cookie FROM accounts WHERE id=?`, id).Scan(&cur); err != nil {
+		logf("[cookie] 读取账号 #%d 现有 cookie 失败，跳过写回: %v", id, err)
+		return
 	}
-	_, _ = getDB().Exec(`UPDATE accounts SET cookie=? WHERE id=?`, cookie, id)
+	if got, want := cookieIdentity(cookie), cookieIdentity(cur); got != want {
+		logf("[cookie] 账号 #%d 的刷新结果身份对不上，已丢弃不写回", id)
+		return
+	}
+	if _, err := getDB().Exec(`UPDATE accounts SET cookie=? WHERE id=?`, cookie, id); err != nil {
+		logf("[cookie] 写回账号 #%d cookie 失败: %v", id, err)
+	}
+}
+
+// mergeAccountSetCookie atomically merges upstream Set-Cookie headers into the
+// latest persisted cookie for account id, preventing lost updates when concurrent
+// requests or background rotation refresh 1PSIDTS/SIDCC simultaneously.
+func mergeAccountSetCookie(id int64, setCookie []string) string {
+	if id <= 0 || len(setCookie) == 0 {
+		return ""
+	}
+	cookieWriteMu.Lock()
+	defer cookieWriteMu.Unlock()
+	var cur string
+	if err := getDB().QueryRow(`SELECT cookie FROM accounts WHERE id=?`, id).Scan(&cur); err != nil {
+		return ""
+	}
+	merged := mergeSetCookie(cur, setCookie)
+	if merged == cur {
+		return cur
+	}
+	if got, want := cookieIdentity(merged), cookieIdentity(cur); got != want {
+		logf("[cookie] 账号 #%d 的 Set-Cookie 合并结果身份对不上，已丢弃不写回", id)
+		return cur
+	}
+	if _, err := getDB().Exec(`UPDATE accounts SET cookie=? WHERE id=?`, merged, id); err != nil {
+		logf("[cookie] 写回账号 #%d 合并后 cookie 失败: %v", id, err)
+		return cur
+	}
+	return merged
 }
 
 // markXSRFFailure 记一次取 XSRF（抓 /app）失败：是 cookie 的错才累加失败计数，
@@ -1122,6 +1176,10 @@ func accountSync(label string, authuser int, cookie string) (accountSyncResult, 
 		return accountSyncResult{}, err
 	}
 	clearAccountBlocked(hit.ID)
+	clearCheckDead(hit.ID)
+	if hit.Cookie != "" {
+		invalidateXSRF(hit.Cookie)
+	}
 	if reenable {
 		logf("[cookie] 账号 #%d 收到新 cookie，已从自动停用中恢复", hit.ID)
 	}

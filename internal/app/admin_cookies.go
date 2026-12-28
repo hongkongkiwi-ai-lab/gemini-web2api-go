@@ -113,8 +113,8 @@ func handleAdminCookies(w http.ResponseWriter, r *http.Request) {
 			// 浏览器多号登录时的账号序号（/u/N），不传 = 0
 			AuthUser int `json:"authuser"`
 		}
-		body, _ := io.ReadAll(r.Body)
-		if err := json.Unmarshal(body, &p); err != nil {
+		body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+		if err != nil || json.Unmarshal(body, &p) != nil {
 			writeJSON(w, 400, map[string]string{"error": "bad json"})
 			return
 		}
@@ -231,8 +231,8 @@ func handleAdminCookieItem(w http.ResponseWriter, r *http.Request) {
 			// ProxyID 手动指定绑定的出口（#80），0 = 清掉绑定，下次用到哪个出口再自动绑。
 			ProxyID *int64 `json:"proxy_id"`
 		}
-		body, _ := io.ReadAll(r.Body)
-		if err := json.Unmarshal(body, &p); err != nil {
+		body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+		if err != nil || json.Unmarshal(body, &p) != nil {
 			writeJSON(w, 400, map[string]string{"error": "bad json"})
 			return
 		}

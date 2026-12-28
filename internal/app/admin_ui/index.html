@@ -518,7 +518,7 @@ const pages = {
             <colgroup><col style="width:38%"><col style="width:14%"><col style="width:14%"><col style="width:16%"><col style="width:18%"></colgroup>
             <thead><tr><th>模型</th><th class="nw">请求</th><th class="nw">成功</th><th class="nw">平均</th><th class="nw">Token</th></tr></thead>
             <tbody>${(stats.by_model || []).map(m => `
-              <tr><td class="truncate" title="${escapeHtml(m.model)}">${m.model}</td>
+              <tr><td class="truncate" title="${escapeHtml(m.model)}">${escapeHtml(m.model)}</td>
                   <td class="num nw">${fmt.num(m.requests)}</td>
                   <td class="num nw">${fmt.num(m.success)}</td>
                   <td class="num nw">${fmt.ms(m.avg_ms)}</td>
@@ -2014,13 +2014,16 @@ function modalForm({ title, desc, fields, submitText = '提交' }) {
       <label>${escapeHtml(t(f.label))}${f.required ? ' *' : ''}</label>
       ${f.options ? `<select data-name="${escapeHtml(f.name)}">${f.options.map(o =>
         `<option value="${escapeHtml(o.value)}"${o.value === f.value ? ' selected' : ''}>${escapeHtml(t(o.label))}</option>`).join('')}</select>`
+      : f.type === 'textarea' ? `<textarea data-name="${escapeHtml(f.name)}" rows="${f.rows || 6}"
+             placeholder="${escapeHtml(t(f.placeholder || ''))}">${escapeHtml(f.value || '')}</textarea>`
       : `<input data-name="${escapeHtml(f.name)}" type="${f.password ? 'password' : 'text'}"
              placeholder="${escapeHtml(t(f.placeholder || ''))}"
              value="${escapeHtml(f.value || '')}" />`}
       ${f.hint ? `<div class="hint">${escapeHtml(t(f.hint))}</div>` : ''}
     </div>`).join('');
+  const hasTextarea = fields.some(f => f.type === 'textarea');
   return buildModal({
-    title, desc, bodyHTML: html, submitText, allowEnter: true,
+    title, desc, bodyHTML: html, submitText, allowEnter: !hasTextarea,
     onSubmit: (overlay) => {
       const out = {};
       for (const f of fields) {
@@ -2349,8 +2352,8 @@ async function loadSideStat() {
     if (dot) dot.classList.toggle('bad', !root);
     if (ht) ht.textContent = t(root ? '运行中' : '无法连接');
     box.innerHTML = [
-      ['版本', root ? 'v' + root.version : '—'],
-      ['模型', root ? root.models.length + (LANG === 'en' ? ' models' : ' 个') : '—'],
+      ['版本', root ? 'v' + escapeHtml(String(root.version || '')) : '—'],
+      ['模型', root ? (root.models || []).length + (LANG === 'en' ? ' models' : ' 个') : '—'],
       ['Cookie', ck && ck.items && ck.items.length ? ck.items.length + (LANG === 'en' ? ' accounts' : ' 个') : t('匿名')],
       ['IP slot', usage ? (usage.items || []).length + (LANG === 'en' ? ' slots' : ' 个') : '—'],
     ].map(([k, v]) => `<div class="sf-row"><span>${t(k)}</span><b>${v}</b></div>`).join('');
@@ -2376,8 +2379,9 @@ function renderLogin() {
     </div>`;
   updateLangUI();
   document.getElementById('tokenInput').focus();
-  document.getElementById('tokenInput').addEventListener('keydown', e => {
-    if (e.key === 'Enter') doLogin();
+  ['tokenInput', 'totpInput'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.addEventListener('keydown', e => { if (e.key === 'Enter') doLogin(); });
   });
 }
 
@@ -2387,8 +2391,16 @@ async function doLogin() {
   const r = await fetch('api/login', { method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ token: tok, totp }) });
-  if (r.ok) renderShell();
-  else document.getElementById('loginErr').textContent = t('Token 错误');
+  if (r.ok) {
+    renderShell();
+    return;
+  }
+  let msg = t('Token 错误');
+  try {
+    const j = await r.json();
+    if (j && j.error) msg = t(j.error);
+  } catch (e) {}
+  document.getElementById('loginErr').textContent = msg;
 }
 
 // ── 检查更新 ─────────────────────────────────────────────────────────────
