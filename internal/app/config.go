@@ -3,6 +3,8 @@ package app
 import (
 	"encoding/json"
 	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 )
 
@@ -137,16 +139,34 @@ func defaultConfig() Config {
 	}
 }
 
-func loadConfig(path string) error {
-	cfg = defaultConfig()
-	if path == "" {
-		for _, p := range []string{"./config.json", os.ExpandEnv("$HOME/.config/gemini-web2api/config.json")} {
-			if _, err := os.Stat(p); err == nil {
-				path = p
-				break
-			}
+func resolveConfigPath(path string) string {
+	if strings.TrimSpace(path) != "" {
+		return path
+	}
+	for _, p := range []string{"./config.json", os.ExpandEnv("$HOME/.config/gemini-web2api/config.json")} {
+		if _, err := os.Stat(p); err == nil {
+			return p
 		}
 	}
+	return ""
+}
+
+// localConfigPath returns the sibling per-host override file for a base config path
+// (e.g. "/path/to/config.json" -> "/path/to/config.local.json").
+func localConfigPath(path string) string {
+	if strings.TrimSpace(path) == "" {
+		return ""
+	}
+	ext := filepath.Ext(path)
+	if strings.EqualFold(ext, ".json") {
+		return strings.TrimSuffix(path, ext) + ".local" + ext
+	}
+	return path + ".local.json"
+}
+
+func loadConfig(path string) error {
+	cfg = defaultConfig()
+	path = resolveConfigPath(path)
 	if path == "" {
 		return nil
 	}
@@ -156,6 +176,15 @@ func loadConfig(path string) error {
 	}
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		return err
+	}
+	if localPath := localConfigPath(path); localPath != "" {
+		if localData, err := os.ReadFile(localPath); err == nil {
+			if err := json.Unmarshal(localData, &cfg); err != nil {
+				return err
+			}
+		} else if !os.IsNotExist(err) {
+			return err
+		}
 	}
 	return cfg.AccountRouting.validate()
 }

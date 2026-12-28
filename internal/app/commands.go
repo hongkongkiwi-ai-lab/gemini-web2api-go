@@ -18,6 +18,9 @@ func dispatchCommand(args []string) bool {
 		return false
 	}
 	switch args[0] {
+	case "config":
+		runConfigCommand(args[1:])
+		return true
 	case "totp":
 		runTOTPCommand(args[1:])
 		return true
@@ -56,6 +59,8 @@ func printCommandHelp() {
 
 Usage:
   gemini-web2api-go [server flags]
+  gemini-web2api-go config <export|diff|sync> [flags]
+  gemini-web2api-go totp [--secret BASE32]
   gemini-web2api-go version
   gemini-web2api-go update [--check | --apply] [--restart] [--service-label LABEL]
   gemini-web2api-go service <install|uninstall|status> [flags]
