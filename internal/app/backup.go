@@ -160,9 +160,19 @@ func runRestoreCommand(args []string) {
 	if dbPath == "" {
 		dbPath = filepath.Join("data", "gemini.db")
 	}
-	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
 		fmt.Fprintf(os.Stderr, "restore: %v\n", err)
 		os.Exit(1)
+	}
+	// Verify backup SQLite integrity before overwriting the live DB.
+	if checkDB, err := sql.Open("sqlite", fmt.Sprintf("file:%s?mode=ro", backupDB)); err == nil {
+		var integrity string
+		qerr := checkDB.QueryRow(`PRAGMA integrity_check`).Scan(&integrity)
+		_ = checkDB.Close()
+		if qerr != nil || integrity != "ok" {
+			fmt.Fprintf(os.Stderr, "restore: backup failed PRAGMA integrity_check (err=%v, result=%q)\n", qerr, integrity)
+			os.Exit(1)
+		}
 	}
 	// Keep a safety snapshot if a current database exists.
 	if _, err := os.Stat(dbPath); err == nil {
@@ -178,6 +188,9 @@ func runRestoreCommand(args []string) {
 		fmt.Fprintf(os.Stderr, "restore: %v\n", err)
 		os.Exit(1)
 	}
+	// Remove stale WAL/SHM sidecars so old frames cannot corrupt the restored DB.
+	_ = os.Remove(dbPath + "-wal")
+	_ = os.Remove(dbPath + "-shm")
 	if cfgFile := backupConfigPath(*configPath); cfgFile != "" {
 		if _, err := os.Stat(filepath.Join(src, "config.json")); err == nil {
 			_ = copyFileMode(filepath.Join(src, "config.json"), cfgFile, 0o600)

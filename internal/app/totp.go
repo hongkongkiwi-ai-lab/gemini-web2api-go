@@ -11,7 +11,13 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"time"
+)
+
+var (
+	totpReplayMu   sync.Mutex
+	totpLastStep   = map[string]int64{}
 )
 
 // TOTP (RFC 6238, SHA-1, 30s period, 6 digits) for optional admin 2FA.
@@ -50,13 +56,30 @@ func verifyTOTP(secret, code string, now time.Time) bool {
 	if len(code) != 6 {
 		return false
 	}
+	baseStep := now.Unix() / 30
+	normSecret := strings.ToUpper(strings.NewReplacer(" ", "", "-", "").Replace(strings.TrimSpace(secret)))
 	for _, delta := range []int64{-1, 0, 1} {
-		want, err := totpCode(secret, time.Unix(now.Unix()+delta*30, 0))
+		step := baseStep + delta
+		want, err := totpCode(secret, time.Unix(step*30, 0))
 		if err == nil && subtle.ConstantTimeCompare([]byte(code), []byte(want)) == 1 {
+			totpReplayMu.Lock()
+			prev, seen := totpLastStep[normSecret]
+			if seen && step <= prev {
+				totpReplayMu.Unlock()
+				return false
+			}
+			totpLastStep[normSecret] = step
+			totpReplayMu.Unlock()
 			return true
 		}
 	}
 	return false
+}
+
+func resetTOTPReplayState() {
+	totpReplayMu.Lock()
+	totpLastStep = map[string]int64{}
+	totpReplayMu.Unlock()
 }
 
 func runTOTPCommand(args []string) {

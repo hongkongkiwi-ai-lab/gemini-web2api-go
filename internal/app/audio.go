@@ -2,10 +2,12 @@ package app
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"math"
 	"net/http"
+	"strconv"
 	"strings"
 )
 
@@ -148,16 +150,25 @@ func writeAudioError(w http.ResponseWriter, status int, typ, message string) {
 }
 
 func writeAudioCallError(w http.ResponseWriter, err error) {
-	switch e := err.(type) {
-	case *PromptTooLongError:
-		writeAudioError(w, http.StatusBadRequest, "invalid_request_error", e.Error())
-	case *RateLimitError:
-		writeAudioError(w, http.StatusTooManyRequests, "rate_limit_error", e.Error())
-	case *ModelDowngradedError:
-		writeAudioError(w, http.StatusTooManyRequests, "rate_limit_error", e.Error())
-	default:
-		writeAudioError(w, http.StatusBadGateway, "api_error", "upstream error: "+err.Error())
+	var ptl *PromptTooLongError
+	if errors.As(err, &ptl) {
+		writeAudioError(w, http.StatusBadRequest, "invalid_request_error", ptl.Error())
+		return
 	}
+	var rle *RateLimitError
+	if errors.As(err, &rle) {
+		writeAudioError(w, http.StatusTooManyRequests, "rate_limit_error", rle.Error())
+		return
+	}
+	var mde *ModelDowngradedError
+	if errors.As(err, &mde) {
+		if mde.RetryAfter > 0 {
+			w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(mde.RetryAfter.Seconds()))))
+		}
+		writeAudioError(w, http.StatusTooManyRequests, "rate_limit_error", mde.Error())
+		return
+	}
+	writeAudioError(w, http.StatusBadGateway, "api_error", "upstream error: "+err.Error())
 }
 
 func handleAudioTranscriptions(w http.ResponseWriter, r *http.Request) {

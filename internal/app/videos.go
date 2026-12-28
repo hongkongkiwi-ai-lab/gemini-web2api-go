@@ -282,6 +282,9 @@ var videoCall = callGemini
 // left it fails with the pool-exhausted error and the earliest reset.
 func callOnVideoAccount(j *videoJob, mc ModelConfig, images []pendingUpload) (*StreamResult, error) {
 	skip := videoCoolingAccounts()
+	for id := range blockedAccounts() {
+		skip[id] = true
+	}
 	var res *StreamResult
 	var err error
 	for tries := len(accountList()); tries > 0; tries-- {

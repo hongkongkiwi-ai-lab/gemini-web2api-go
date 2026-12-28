@@ -535,11 +535,14 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
 
 	t0 := time.Now()
 	var lastErr error
+	xsrfRetried := false
+	blRetried := false
 	for attempt := 0; attempt < rtCfg().RetryAttempts; attempt++ {
 		statusCode, raw, ttfb, setCookie, err := doGeminiRequest(endpoint, body, geminiHeaders, proxyURL, lineCB)
 		if len(setCookie) > 0 && conv.cookie != "" {
 			if merged := mergeSetCookie(conv.cookie, setCookie); merged != conv.cookie {
 				conv.cookie = merged
+				updateAccountCookie(conv.accountID, merged)
 			}
 		}
 		// 降级：同一个号重试还是降级，直接交给上层（见 gemini.go 同一处）。
@@ -548,6 +551,36 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
 			return &StreamResult{ProxyID: p.ID, ProxyName: p.Name, AccountID: conv.accountID,
 				UpstreamModel: mde.Reported, TotalMs: time.Since(t0).Milliseconds(),
 				Emitted: tracker.emitted, EmittedReasoning: rtracker.emitted}, err
+		}
+		if err == nil && statusCode == 400 && isXSRFError(string(raw)) && conv.cookie != "" && !xsrfRetried && tracker.emitted == "" && rtracker.emitted == "" {
+			xsrfRetried = true
+			invalidateXSRF(conv.cookie)
+			if tok, xerr := getXSRF(conv.cookie, conv.authuser, proxyURL); xerr == nil && tok != "" {
+				xsrf = tok
+				body = buildBody(xsrf)
+				attempt--
+				continue
+			}
+		}
+		if err == nil && (statusCode == 405 || statusCode == 400) && !blRetried && rtCfg().GeminiBLAuto && tracker.emitted == "" && rtracker.emitted == "" {
+			blRetried = true
+			oldBL := currentBL(proxyURL)
+			if newBL := refreshBLSync(proxyURL); newBL != "" && newBL != oldBL {
+				endpoint = fmt.Sprintf(
+					"%s/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate?bl=%s&hl=en&_reqid=%d&rt=c",
+					geminiBase(conv.authuser), newBL, reqid)
+				attempt--
+				continue
+			}
+		}
+		if err == nil && statusCode == 200 && hasBardError(string(raw), 1061) {
+			lastErr = errAccountNoGemini
+			if conv.accountID > 0 {
+				markAccountBlocked(conv.accountID, string(appPageBlockUnavailable), errAccountNoGemini.Error(), accountBlockCooldown)
+				markAccountResult(conv.accountID, false, errAccountNoGemini.Error())
+			}
+			logf("[conv] 账号 #%d 回 1061（Gemini 对这个号不可用），隔离并中止重试", conv.accountID)
+			break
 		}
 		if err == nil && statusCode == 200 && upstreamRejectedTooLarge(string(raw), len(prompt)) {
 			logf("[conv] 上游嫌请求太大直接拒了（正文 %d 字节），不重试", len(prompt))
@@ -561,9 +594,10 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
 				lastErr = err
 			} else {
 				lastErr = fmt.Errorf("upstream HTTP %d: %s", statusCode, truncate(string(raw), 160))
+				markCookieByStatus(conv.accountID, statusCode, lastErr.Error())
 			}
-			// 出错话术跟出口无关，不记进代理健康度
-			if pickedOK && !errors.Is(err, errUpstreamFailureReply) {
+			// 出错话术和流式空闲超时跟出口无关，不记进代理健康度
+			if pickedOK && !errors.Is(err, errUpstreamFailureReply) && !errors.Is(err, errIdleTimeout) {
 				recordProxyResult(p.ID, false, lastErr.Error())
 			}
 			if tracker.emitted != "" || rtracker.emitted != "" {
@@ -656,8 +690,12 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 		prompt = buildContinuationPrompt(messages[prefixLen:], tools, toolChoice)
 		logf("[conv] 续接命中 turn=%d，只发 %d 字节（新增 %d 条消息，历史留服务端）", conv.turn, len(prompt), len(messages)-prefixLen)
 	}
-	// 多轮不转附件，正文超过硬上限就报错。挑号之前判，免得白占一个号。
+	// 多轮首轮正文超过内联硬上限时，若有登录号则回退单轮路径自动走 message.txt 附件上传（兼容大上下文 coding agent）。
 	if len(prompt) > promptInlineMaxBytes {
+		if fresh && hasCookie() {
+			logf("[conv] 首轮正文 %d 字节超过内联上限，回退单轮路径以启用上下文附件上传", len(prompt))
+			return callGemini(prompt, latestUserMessage(messages), mc, tools, nil, onDelta, onReasoning)
+		}
 		return "", nil, &StreamResult{}, &PromptTooLongError{
 			Kind: limitInlineMax, Bytes: len(prompt), Budget: promptInlineMaxBytes, HasCookie: hasCookie()}
 	}
@@ -709,10 +747,14 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 			}
 		}
 		res, err = runConversationTurn(prompt, mc, conv, onDelta, onReasoning)
-		// 新会话的号取不到 XSRF（convXSRF 里已记过失败）：排除它，换下一个号。
+		// 新会话的号取不到 XSRF（convXSRF 里已记过失败）或回 1061（已隔离）：排除它，换下一个号。
 		var unusable *convAccountUnusableError
 		if fresh && errors.As(err, &unusable) && unusable.AccountID > 0 {
 			exclude[unusable.AccountID] = true
+			continue
+		}
+		if fresh && errors.Is(err, errAccountNoGemini) && conv.accountID > 0 && res.Emitted == "" && res.EmittedReasoning == "" {
+			exclude[conv.accountID] = true
 			continue
 		}
 		if !retryOnAnotherAccount(res, err, mc, exclude) || !fresh {

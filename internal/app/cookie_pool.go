@@ -194,9 +194,14 @@ func accountByID(id int64) *CookieAccount {
 	return &a
 }
 
-// accountDelete 删除一条。
+// accountDelete 删除一条并清理关联内存状态。
 func accountDelete(id int64) error {
 	_, err := getDB().Exec(`DELETE FROM accounts WHERE id=?`, id)
+	if err == nil {
+		clearAccountBlocked(id)
+		clearCheckDead(id)
+		clearAccountDowngrades(id)
+	}
 	return err
 }
 

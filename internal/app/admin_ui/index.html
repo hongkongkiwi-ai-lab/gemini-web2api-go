@@ -654,7 +654,10 @@ const pages = {
     return `
       <div class="panel page-fill">
         <h2>代理池
-          <span class="controls"><button class="btn" onclick="addProxy()">+ 添加代理</button></span>
+          <span class="controls">
+            <button class="btn muted" style="margin-right:8px" onclick="bulkImportProxies()">${LANG === 'en' ? 'Bulk Import' : '批量导入'}</button>
+            <button class="btn" onclick="addProxy()">+ 添加代理</button>
+          </span>
         </h2>
         <details class="note">
           <summary>每个代理是一个独立 IP slot</summary>
@@ -684,11 +687,15 @@ const pages = {
                 <td class="num nw">${p.id}</td>
                 <td class="truncate" title="${escapeHtml(p.name)}">${escapeHtml(p.name)}</td>
                 <td class="pre truncate" title="${escapeHtml(p.url)}">${escapeHtml(p.url)}</td>
-                <td class="nw">${p.enabled ? '<span class="badge ok">已启用</span>' : '<span class="badge muted">已禁用</span>'}</td>
+                <td class="nw">${p.circuit_open
+                  ? '<span class="badge warn" title="' + escapeHtml(p.cooldown_until ? 'cooldown until ' + fmt.ts(p.cooldown_until) : 'circuit open') + '">' + (LANG === 'en' ? 'Cooling' : '熔断中') + '</span>'
+                  : p.enabled ? '<span class="badge ok">已启用</span>' : '<span class="badge muted">已禁用</span>'}${p.weight > 1 ? ` <span class="badge muted">w=${p.weight}</span>` : ''}${p.bound_accounts > 0 ? ` <span class="badge muted" title="${LANG === 'en' ? p.bound_accounts + ' bound account(s)' : '绑定账号数: ' + p.bound_accounts}">×${p.bound_accounts}</span>` : ''}</td>
                 <td class="num nw">${p.fail_count > 0 ? '<span class="badge fail">' + p.fail_count + '</span>' : p.fail_count}</td>
                 <td class="pre truncate" title="${escapeHtml(t(p.last_error || ''))}">${escapeHtml(t(p.last_error) || '—')}</td>
                 <td class="nw">
                   <span class="actions">
+                    <button class="btn muted" onclick="testProxyRow(${p.id}, this)">${LANG === 'en' ? 'Test' : '测试'}</button>
+                    <button class="btn muted" onclick="editProxy(${p.id}, ${JSON.stringify(p.name || '').replace(/"/g, '&quot;')}, ${p.weight || 1})">${LANG === 'en' ? 'Edit' : '编辑'}</button>
                     <button class="btn muted" onclick="toggleProxy(${p.id})">${p.enabled ? '禁用' : '启用'}</button>
                     <button class="btn muted" onclick="resetProxy(${p.id})">重置</button>
                     <button class="btn danger" onclick="delProxy(${p.id})">删除</button>
@@ -744,9 +751,11 @@ const pages = {
             <tbody>${items.map(a => `
               <tr class="${a.health === 'dead' ? 'row-dead' : ''}">
                 <td class="num nw">${a.id}</td>
-                <td class="truncate" title="${escapeHtml(a.label || '')}">${a.label ? escapeHtml(a.label) : '<span class="badge muted">未命名</span>'}${a.authuser > 0 ? ` <span class="badge muted" title="${LANG === 'en' ? 'Account index: requests go to /u/' + a.authuser + '/' : '账号序号：请求走 /u/' + a.authuser + '/'}">/u/${a.authuser}</span>` : ''}</td>
+                <td class="truncate" title="${escapeHtml(a.label || '')}">${a.label ? escapeHtml(a.label) : '<span class="badge muted">未命名</span>'}${a.authuser > 0 ? ` <span class="badge muted" title="${LANG === 'en' ? 'Account index: requests go to /u/' + a.authuser + '/' : '账号序号：请求走 /u/' + a.authuser + '/'}">/u/${a.authuser}</span>` : ''}${a.plan ? ` <span class="badge muted">${escapeHtml(a.plan)}</span>` : ''}</td>
                 <td class="nw">${
-                  a.health === 'dead' ? '<span class="badge fail" title="鉴权在失败，多半 cookie 过期了，建议用 Firefox 重新导出">疑似失效</span>'
+                  a.state === 'blocked' ? '<span class="badge fail" title="' + escapeHtml((a.block_reason || 'blocked') + (a.block_until ? ' until ' + fmt.ts(a.block_until) : '')) + '">' + (LANG === 'en' ? 'Blocked' : '已隔离') + '</span>'
+                  : a.state === 'quota_cooling' ? '<span class="badge warn" title="' + escapeHtml((a.cooling_models || []).map(c => c.model + (c.until ? ' -> ' + fmt.ts(c.until) : '')).join(', ')) + '">' + (LANG === 'en' ? 'Cooling' : '冷却中') + '</span>'
+                  : a.health === 'dead' ? '<span class="badge fail" title="鉴权在失败，多半 cookie 过期了，建议用 Firefox 重新导出">疑似失效</span>'
                   : a.health === 'disabled' ? '<span class="badge muted">禁用</span>'
                   : a.health === 'unknown' ? '<span class="badge warn" title="还没成功用过，点「检测」确认">待检测</span>'
                   : '<span class="badge ok">正常</span>'
@@ -1302,19 +1311,83 @@ async function addProxy() {
       { name: 'name', label: '名称', placeholder: 'vps-uk-1', required: true,
         hint: '随便起，admin 面板里用来区分' },
       { name: 'url', label: '代理 URL', placeholder: 'http://user:pass@1.2.3.4:8080', required: true,
-        hint: '支持 http:// / https:// / socks5:// 协议' },
+        hint: '支持 http:// / https:// / socks5:// / socks5h:// 协议' },
+      { name: 'weight', label: '权重', placeholder: '1', value: '1',
+        hint: '轮询权重（默认 1，越大分配越多）' },
     ],
   });
   if (!data) return;
+  const w = Math.max(1, parseInt(data.weight || '1', 10) || 1);
   const r = await fetch('api/proxies', {
     method: 'POST', credentials: 'include',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ name: data.name, url: data.url, weight: 1 }),
+    body: JSON.stringify({ name: data.name, url: data.url, weight: w }),
   });
   const j = await r.json();
   if (j.error) return flash(t('添加失败：') + t(j.error));
   flash(t('代理已添加'));
   await refreshPage();
+}
+async function editProxy(id, curName, curWeight) {
+  const data = await modalForm({
+    title: LANG === 'en' ? `Edit Proxy #${id}` : `编辑代理 #${id}`,
+    desc: LANG === 'en' ? 'Leave URL empty to keep the existing URL/credentials.' : '代理 URL 留空则保持原有地址与凭证不变。',
+    fields: [
+      { name: 'name', label: '名称', value: curName || '', required: true },
+      { name: 'url', label: '代理 URL', placeholder: LANG === 'en' ? '(unchanged)' : '（留空不改）' },
+      { name: 'weight', label: '权重', value: String(curWeight || 1) },
+    ],
+  });
+  if (!data) return;
+  const payload = { name: data.name, weight: Math.max(1, parseInt(data.weight || '1', 10) || 1) };
+  if (data.url && data.url.trim()) payload.url = data.url.trim();
+  const r = await fetch('api/proxies/' + id, {
+    method: 'PATCH', credentials: 'include',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const j = await r.json();
+  if (j.error) return flash(t('保存失败：') + t(j.error));
+  flash(LANG === 'en' ? 'Proxy updated' : '代理已更新');
+  await refreshPage();
+}
+async function bulkImportProxies() {
+  const data = await modalForm({
+    title: LANG === 'en' ? 'Bulk Import Proxies' : '批量导入代理',
+    desc: LANG === 'en' ? 'One per line: URL or name|URL|weight (lines starting with # are ignored).' : '每行一条：代理 URL 或 名称|URL|权重（# 开头忽略）。',
+    fields: [
+      { name: 'lines', label: LANG === 'en' ? 'Proxies' : '代理列表', type: 'textarea', rows: 8, required: true,
+        placeholder: 'vps-1|http://user:pass@1.2.3.4:8080|2\nsocks5h://127.0.0.1:1080' },
+    ],
+  });
+  if (!data) return;
+  const r = await fetch('api/proxies/bulk', {
+    method: 'POST', credentials: 'include',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ lines: data.lines }),
+  });
+  const j = await r.json();
+  if (j.error) return flash(t('导入失败：') + t(j.error));
+  const msg = LANG === 'en'
+    ? `Imported ${j.created || 0}, skipped ${j.skipped || 0}${(j.errors || []).length ? `, errors: ${j.errors.length}` : ''}`
+    : `导入 ${j.created || 0} 条，跳过 ${j.skipped || 0} 条${(j.errors || []).length ? `，失败 ${j.errors.length} 条` : ''}`;
+  flash(msg);
+  await refreshPage();
+}
+async function testProxyRow(id, btn) {
+  const old = btn.textContent;
+  btn.textContent = '…'; btn.disabled = true;
+  try {
+    const r = await fetch('api/test?proxy_id=' + id, { credentials: 'include' });
+    const j = await r.json();
+    flash(j.ok
+      ? `${j.proxy_name || '#' + id}: OK (${j.total_ms}ms)`
+      : `${j.proxy_name || '#' + id}: ${j.status || 'fail'} (${j.diagnostic || j.error || ''})`);
+  } catch (e) {
+    flash(String(e));
+  } finally {
+    btn.textContent = old; btn.disabled = false;
+  }
 }
 async function delProxy(id) {
   const ok = await modalConfirm({
@@ -1776,7 +1849,7 @@ async function runTest() {
     `;
     if (LANG === 'en') translateTree(box, true);
   } catch (e) {
-    box.innerHTML = `<div class="err">${t('测试请求失败：' + e.message)}</div>`;
+    box.innerHTML = `<div class="err">${escapeHtml(t('测试请求失败：') + e.message)}</div>`;
   }
 }
 
@@ -1989,7 +2062,7 @@ async function switchPage(name, force = false) {
     html = await pages[name]();
   } catch (e) {
     clearTimeout(slow);
-    if (seq === pageSeq) main.innerHTML = '<div class="empty">' + e.message + '</div>';
+    if (seq === pageSeq) main.innerHTML = '<div class="empty">' + escapeHtml(e.message) + '</div>';
     return;
   }
   clearTimeout(slow);

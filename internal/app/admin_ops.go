@@ -121,9 +121,10 @@ func handleAdminAudit(w http.ResponseWriter, r *http.Request) {
 }
 
 func handleAdminUpdate(w http.ResponseWriter, r *http.Request) {
+	// Always lock updates to the server-configured repo (never accept caller-supplied repo over HTTP).
+	repo := effectiveUpdateRepo("")
 	switch r.Method {
 	case http.MethodGet:
-		repo := effectiveUpdateRepo(r.URL.Query().Get("repo"))
 		rel, err := fetchLatestRelease(repo)
 		if err != nil {
 			writeJSON(w, 502, map[string]interface{}{
@@ -144,13 +145,11 @@ func handleAdminUpdate(w http.ResponseWriter, r *http.Request) {
 		})
 	case http.MethodPost:
 		var body struct {
-			Repo    string `json:"repo"`
-			Restart bool   `json:"restart"`
+			Restart bool `json:"restart"`
 		}
 		if r.Body != nil {
 			_ = json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&body)
 		}
-		repo := effectiveUpdateRepo(body.Repo)
 		rel, err := fetchLatestRelease(repo)
 		if err != nil {
 			writeJSON(w, 502, map[string]string{"error": err.Error()})

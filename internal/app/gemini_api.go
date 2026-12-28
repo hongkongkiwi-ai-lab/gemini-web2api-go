@@ -517,6 +517,9 @@ func prepareGemini(w http.ResponseWriter, r *http.Request, model string) (*gemin
 	}
 	tc := req.GenerationConfig.ThinkingConfig
 	modelCfg = withThinking(modelName, modelCfg, geminiThinking(tc.ThinkingLevel, tc.ThinkingBudget))
+	if !applyAccountRoute(w, r, modelName, &modelCfg) {
+		return nil, false
+	}
 	if strings.Contains(strings.ToLower(req.GenerationConfig.ResponseMimeType), "json") || req.GenerationConfig.ResponseSchema != nil {
 		messages = prependSystemInstruction(messages, jsonResponseInstruction(req.GenerationConfig.ResponseSchema))
 	}

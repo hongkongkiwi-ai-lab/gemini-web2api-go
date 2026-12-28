@@ -167,6 +167,7 @@ func providerRoute(selector, name string, mc ModelConfig) accountRoute {
 // Snapshot only IDs for discovery. The picker rechecks status before use.
 func enabledPlans() map[string]bool {
 	plans := map[string]bool{}
+	blocked := blockedAccounts()
 	rows, err := getDB().Query("SELECT id FROM accounts WHERE status='enabled'")
 	if err != nil {
 		return plans
@@ -175,6 +176,9 @@ func enabledPlans() map[string]bool {
 	for rows.Next() {
 		var id int64
 		if rows.Scan(&id) == nil {
+			if blocked[id] {
+				continue
+			}
 			if plan := cfg.AccountRouting.Accounts[id]; plan != "" {
 				plans[plan] = true
 			}

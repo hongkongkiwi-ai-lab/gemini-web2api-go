@@ -547,6 +547,9 @@ func handleAnthropicMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	modelCfg = withThinking(modelName, modelCfg, effortThinking(getStr(oaReq, "reasoning_effort")))
+	if !applyAccountRoute(w, r, modelName, &modelCfg) {
+		return
+	}
 	tools := anthropicOpenAITools(oaReq)
 	if err := rejectUnsupported(oaReq, messages); err != nil {
 		writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", err.Error())

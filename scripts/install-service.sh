@@ -90,6 +90,9 @@ ensure_config() {
 JSON
   fi
   chmod 600 "$CONFIG"
+  if [ "$SCOPE" = "system" ] && [ -n "$SERVICE_USER" ] && [ "$SERVICE_USER" != "root" ]; then
+    chown "$SERVICE_USER" "$(dirname "$CONFIG")" "$CONFIG" "$DATA_DIR" 2>/dev/null || true
+  fi
   echo "created $CONFIG (set db_path and admin_token before exposing the panel)"
 }
 

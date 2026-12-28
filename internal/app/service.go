@@ -149,8 +149,36 @@ func ensureServiceConfig(o serviceOptions) error {
 	if err := os.WriteFile(o.config, append(b, '\n'), 0o600); err != nil {
 		return err
 	}
+	chownServicePaths(o, filepath.Dir(o.config), o.config, o.dataDir)
 	fmt.Printf("created %s (admin_token generated; read it from the config file)\n", o.config)
 	return nil
+}
+
+func chownServicePaths(o serviceOptions, paths ...string) {
+	if !o.system || o.user == "" || o.user == "root" || runtime.GOOS == "windows" {
+		return
+	}
+	u, err := user.Lookup(o.user)
+	if err != nil {
+		return
+	}
+	uid, err1 := strconv.Atoi(u.Uid)
+	gid, err2 := strconv.Atoi(u.Gid)
+	if err1 != nil || err2 != nil {
+		return
+	}
+	if o.group != "" {
+		if g, gerr := user.LookupGroup(o.group); gerr == nil {
+			if parsed, perr := strconv.Atoi(g.Gid); perr == nil {
+				gid = parsed
+			}
+		}
+	}
+	for _, p := range paths {
+		if p != "" {
+			_ = os.Chown(p, uid, gid)
+		}
+	}
 }
 
 func xmlEscape(s string) string {

@@ -7,9 +7,9 @@
 #>
 param(
   [string]$Name = "gemini-web2api",
-  [string]$Binary = "$PSScriptRoot\..\gemini-web2api-go.exe",
-  [string]$Config = "$env:LOCALAPPDATA\gemini-web2api\config.json",
-  [string]$DataDir = "$env:LOCALAPPDATA\gemini-web2api",
+  [string]$Binary = "$env:ProgramFiles\gemini-web2api\gemini-web2api-go.exe",
+  [string]$Config = "$env:ProgramData\gemini-web2api\config.json",
+  [string]$DataDir = "$env:ProgramData\gemini-web2api",
   [int]$Port = 0,
   [switch]$Uninstall,
   [switch]$Status,

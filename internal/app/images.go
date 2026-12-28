@@ -3,11 +3,14 @@ package app
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"mime/multipart"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -170,16 +173,25 @@ func writeOpenAIImageError(w http.ResponseWriter, status int, typ, msg string) {
 }
 
 func writeOpenAIImageCallError(w http.ResponseWriter, err error) {
-	switch e := err.(type) {
-	case *PromptTooLongError:
-		writeOpenAIImageError(w, http.StatusBadRequest, "invalid_request_error", e.Error())
-	case *RateLimitError:
-		writeOpenAIImageError(w, http.StatusTooManyRequests, "rate_limit_error", e.Error())
-	case *ModelDowngradedError:
-		writeOpenAIImageError(w, http.StatusTooManyRequests, "rate_limit_error", e.Error())
-	default:
-		writeOpenAIImageError(w, http.StatusBadGateway, "api_error", "upstream error: "+err.Error())
+	var ptl *PromptTooLongError
+	if errors.As(err, &ptl) {
+		writeOpenAIImageError(w, http.StatusBadRequest, "invalid_request_error", ptl.Error())
+		return
 	}
+	var rle *RateLimitError
+	if errors.As(err, &rle) {
+		writeOpenAIImageError(w, http.StatusTooManyRequests, "rate_limit_error", rle.Error())
+		return
+	}
+	var mde *ModelDowngradedError
+	if errors.As(err, &mde) {
+		if mde.RetryAfter > 0 {
+			w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(mde.RetryAfter.Seconds()))))
+		}
+		writeOpenAIImageError(w, http.StatusTooManyRequests, "rate_limit_error", mde.Error())
+		return
+	}
+	writeOpenAIImageError(w, http.StatusBadGateway, "api_error", "upstream error: "+err.Error())
 }
 
 func handleImageGenerations(w http.ResponseWriter, r *http.Request) {
